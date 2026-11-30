@@ -1,0 +1,9 @@
+# Pinned to the versions the reference uses (soup-cli 0.78.0 [train] extra).
+# torch is NOT pinned here: it stays the Kaggle image build (>= 2.6, recorded in logs/pip-freeze.txt).
+soup-cli==0.78.0
+peft==0.22.0
+transformers==5.24.1
+trl==0.29.1
+tokenizers==0.23.3
+accelerate==1.16.0
+safetensors==0.8.0
