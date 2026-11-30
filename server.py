@@ -1,16 +1,18 @@
-"""Job API of the Soup backend (brief section 1.2). Training is NOT implemented yet.
+"""Job API of the Soup backend (brief section 1.2).
 
-Milestone 1: request validation, job lifecycle, token isolation, adapter tar format.
-The worker below fakes training (sleep + placeholder files) so the API contract can be checked.
-It is replaced by the real shared trainer in the next milestone.
+Milestone 1: one worker thread trains the queued jobs one at a time (see trainer.py).
 """
 import io
 import json
+import os
+import queue
 import re
 import secrets
 import tarfile
+import tempfile
 import threading
 import time
+import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -20,10 +22,12 @@ ALLOWED_TARGETS = {
     ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
 }
 ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors")
+MAX_BODY_BYTES = 16 * 1024 * 1024  # not set by the brief: protects the server's memory
 
 LOCK = threading.Lock()
 JOBS = {}  # job_id -> dict(token, status, done_steps, total_steps, loss, done_at, adapter, tier)
 STATS = {"accepted": 0, "rejected": 0, "done": 0, "failed": 0}
+QUEUE = queue.Queue()  # (job_id, job) waiting for the worker
 
 
 class BadJob(ValueError):
@@ -55,7 +59,9 @@ def validate(body):
     if alpha != 2 * r:
         raise BadJob("lora.alpha must be 2 * r")
     targets = lora.get("targets")
-    if not isinstance(targets, list) or tuple(targets) not in ALLOWED_TARGETS:
+    # The string check comes first: the set lookup would raise TypeError on a nested list.
+    if (not isinstance(targets, list) or not all(isinstance(t, str) for t in targets)
+            or tuple(targets) not in ALLOWED_TARGETS):
         raise BadJob("lora.targets must be one of the allowed sets")
     train = body.get("train")
     if not isinstance(train, dict):
@@ -84,33 +90,55 @@ def validate(body):
     }
 
 
-def _placeholder_adapter():
-    """Two files in a tar. Not a real PEFT adapter: only the layout is right."""
+def _tar_adapter(adapter_dir):
+    """Tar with exactly the two adapter files (PEFT also writes a README.md: left out)."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
         for name in ADAPTER_FILES:
-            data = json.dumps({"stub": name}).encode()
+            with open(os.path.join(adapter_dir, name), "rb") as f:
+                data = f.read()
             info = tarfile.TarInfo(name)
             info.size = len(data)
             tf.addfile(info, io.BytesIO(data))
     return buf.getvalue()
 
 
-def _worker(job_id, job):
+def _run_job(job_id, job, base):
+    from trainer import train_one_job  # imported here so the API does not need torch to load
+
+    def on_step(done_steps, loss):
+        with LOCK:
+            JOBS[job_id].update(done_steps=done_steps, loss=loss)
+
     with LOCK:
         JOBS[job_id]["status"] = "running"
-    for step in range(job["total_steps"]):
-        time.sleep(0.01)  # stands in for one optimizer step
+    try:
+        with tempfile.TemporaryDirectory() as out_dir:
+            train_one_job(job, out_dir, base=base, on_step=on_step)
+            adapter = _tar_adapter(out_dir)
+    except Exception:  # one bad job must not stop the worker
+        traceback.print_exc()
         with LOCK:
-            JOBS[job_id]["done_steps"] = step + 1
-    adapter = _placeholder_adapter()
+            JOBS[job_id]["status"] = "failed"
+            STATS["failed"] += 1
+        return
     with LOCK:
-        JOBS[job_id].update(status="done", loss=None, done_at=time.time(), adapter=adapter)
+        JOBS[job_id].update(status="done", done_at=time.time(), adapter=adapter)
         STATS["done"] += 1
 
 
-def create_job(body):
+def _worker(base):
+    while True:
+        job_id, job = QUEUE.get()
+        _run_job(job_id, job, base)
+
+
+def create_job(body, tokenizer):
+    from trainer import check_examples
+
     job = validate(body)
+    # Rejected here (400), not accepted and failed later: data that cannot be trained on.
+    check_examples(job["examples"], tokenizer, job["train"]["max_len"])
     job_id = uuid.uuid4().hex[:12]  # server-assigned, may differ from the sent job_id
     token = secrets.token_hex(16)
     with LOCK:
@@ -118,21 +146,30 @@ def create_job(body):
                         "total_steps": job["total_steps"], "loss": None, "done_at": None,
                         "adapter": None, "tier": job["tier"]}
         STATS["accepted"] += 1
-    threading.Thread(target=_worker, args=(job_id, job), daemon=True).start()
+    QUEUE.put((job_id, job))
     return {"job_id": job_id, "token": token, "tier": job["tier"], "deadline": int(time.time()) + 60}
+
+
+def _same_token(sent, expected):
+    """Constant-time comparison. On bytes: compare_digest rejects non-ASCII strings."""
+    try:
+        return secrets.compare_digest(sent.encode("utf-8"), expected.encode("utf-8"))
+    except UnicodeError:
+        return False
 
 
 def _lookup(job_id, auth):
     """Same 404 for a missing job, a wrong token and no token (brief 1.2)."""
     with LOCK:
         j = JOBS.get(job_id)
-        if j is None or not auth or not secrets.compare_digest(auth, j["token"]):
+        if j is None or not auth or not _same_token(auth, j["token"]):
             return None
         return dict(j)
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "soup-backend/0.1"
+    timeout = 30  # seconds: a client that is silent or stalls for this long is disconnected
 
     def _send(self, code, body=b"", ctype="application/json"):
         if isinstance(body, (dict, list)):
@@ -147,17 +184,28 @@ class Handler(BaseHTTPRequestHandler):
         h = self.headers.get("Authorization", "")
         return h[7:] if h.startswith("Bearer ") else None
 
+    def _reject(self, code, message):
+        with LOCK:
+            STATS["rejected"] += 1
+        self._send(code, {"error": message})
+
     def do_POST(self):
         if self.path != "/v1/jobs":
             return self._send(404, {"error": "not found"})
+        # The length is checked before anything is read: read(-1) would wait for the client
+        # to close the connection.
+        length = self.headers.get("Content-Length", "0").strip(" \t")
+        if not re.fullmatch(r"[0-9]+", length):
+            return self._reject(400, "invalid Content-Length")
+        digits = length.lstrip("0") or "0"
+        # Digits are counted first: int() refuses strings of more than 4300 digits.
+        if len(digits) > len(str(MAX_BODY_BYTES)) or int(digits) > MAX_BODY_BYTES:
+            return self._reject(413, "request body too large")
         try:
-            n = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(n) or b"{}")
-            resp = create_job(body)
-        except (BadJob, ValueError) as e:
-            with LOCK:
-                STATS["rejected"] += 1
-            return self._send(400, {"error": str(e)})
+            body = json.loads(self.rfile.read(int(digits)) or b"{}")
+            resp = create_job(body, self.server.tokenizer)
+        except (BadJob, ValueError, RecursionError) as e:  # RecursionError: very deep JSON
+            return self._reject(400, str(e))
         self._send(200, resp)
 
     def do_GET(self):
@@ -181,6 +229,17 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def make_server(base, port=8000):
+    """Start the training worker and return the HTTP server (not yet serving)."""
+    threading.Thread(target=_worker, args=(base,), daemon=True).start()
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    srv.tokenizer = base.tokenizer  # used to check the examples of a submitted job
+    return srv
+
+
 if __name__ == "__main__":
-    srv = ThreadingHTTPServer(("127.0.0.1", 8000), Handler)
-    srv.serve_forever()
+    import trainer
+
+    # The base model is loaded before the port opens, so "ready" means ready to train.
+    base = trainer.load_base(os.environ.get("SOUP_MODEL", trainer.MODEL_ID))
+    make_server(base).serve_forever()

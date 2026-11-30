@@ -1,0 +1,367 @@
+"""CPU tests with a tiny random model. From the repository root:
+
+    python -m unittest discover -s tests -t . -v
+"""
+import io
+import json
+import math
+import os
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
+
+import torch
+from safetensors.torch import load
+
+import check_single
+import server
+import trainer
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+GOOD = {"instruction": "Hi", "output": "Hello"}
+CUT = {"instruction": "word " * 400, "output": "x"}  # the answer lies beyond max_len=128
+MALFORMED = {"output": "no instruction"}
+
+
+def setUpModule():
+    global TMP, MODEL_PATH, BASE, PRISTINE
+    TMP = tempfile.TemporaryDirectory()
+    MODEL_PATH = os.path.join(TMP.name, "tiny-model")
+    check_single.make_tiny_model(MODEL_PATH)
+    BASE = trainer.load_base(MODEL_PATH, device="cpu")
+    PRISTINE = {name: value.clone() for name, value in BASE.model.state_dict().items()}
+
+
+def tearDownModule():
+    TMP.cleanup()
+
+
+def job_body(examples=None, **train):
+    body = check_single.demo_job()
+    if examples is not None:
+        body["examples"] = examples
+    body["train"].update(train)
+    return body
+
+
+class CheckExamples(unittest.TestCase):
+    def check(self, examples):
+        trainer.check_examples(examples, BASE.tokenizer, 128)
+
+    def test_valid_dataset_passes(self):
+        self.check([GOOD] * 32)
+
+    def test_malformed_row_is_named(self):
+        for function in (trainer.check_examples, trainer.encode_examples):
+            with self.assertRaisesRegex(ValueError, r"examples\[1\]: malformed row"):
+                function([GOOD, MALFORMED], BASE.tokenizer, 128)
+
+    def test_row_that_breaks_the_chat_template(self):
+        with self.assertRaisesRegex(ValueError, r"examples\[1\]: cannot be encoded"):
+            self.check([GOOD, dict(GOOD, system=123)])
+
+    def test_one_cut_row_is_named(self):
+        with self.assertRaisesRegex(ValueError, r"examples\[2\]: no answer token"):
+            self.check([GOOD, GOOD, CUT, GOOD])
+
+    def test_all_rows_cut(self):
+        with self.assertRaisesRegex(ValueError, "no example has an answer token"):
+            self.check([CUT] * 32)
+
+
+class Api(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.srv = server.make_server(BASE, port=0)  # 0: any free port
+        cls.url = f"http://127.0.0.1:{cls.srv.server_address[1]}"
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+
+    def call(self, path, body=None, token=None):
+        if body is not None and not isinstance(body, bytes):
+            body = json.dumps(body).encode()
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        request = urllib.request.Request(self.url + path, data=body, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return response.status, response.read()
+        except urllib.error.HTTPError as error:
+            with error:
+                return error.code, error.read()
+
+    def submit(self, body):
+        code, data = self.call("/v1/jobs", body)
+        return code, json.loads(data)
+
+    def wait(self, job):
+        for _ in range(600):
+            state = json.loads(self.call(f"/v1/jobs/{job['job_id']}", token=job["token"])[1])
+            if state["status"] in ("done", "failed"):
+                return state
+            time.sleep(0.1)
+        self.fail("job did not finish")
+
+    def raw(self, request_line, headers=(), body=b"", timeout=10):
+        """Send exact bytes (urllib would not send these headers). Returns the status code."""
+        head = "\r\n".join([request_line, "Host: test"]).encode()
+        for header in headers:
+            head += b"\r\n" + header
+        with socket.create_connection(self.srv.server_address, timeout=timeout) as sock:
+            sock.sendall(head + b"\r\n\r\n" + body)
+            reply = b""
+            while chunk := sock.recv(65536):  # the server closes after one response
+                reply += chunk
+        self.assertTrue(reply, "connection closed without a response")
+        return int(reply.split()[1])
+
+    def post_raw(self, content_length, body=b"", **kwargs):
+        return self.raw("POST /v1/jobs HTTP/1.1", [b"Content-Length: " + content_length],
+                        body, **kwargs)
+
+    def test_non_ascii_token_is_404(self):
+        job = self.submit(job_body())[1]
+        self.assertEqual(self.wait(job)["status"], "done")
+        real = job["token"].encode()
+        # a lone latin-1 byte, UTF-8 text, and the real token with one such byte added
+        for token in (b"\xe9", "токен".encode(), real + b"\xff"):
+            for job_id in (job["job_id"], "missing"):
+                for suffix in ("", "/adapter"):
+                    line = f"GET /v1/jobs/{job_id}{suffix} HTTP/1.1"
+                    code = self.raw(line, [b"Authorization: Bearer " + token])
+                    self.assertEqual(code, 404, (line, token))
+        ok = self.raw(f"GET /v1/jobs/{job['job_id']} HTTP/1.1", [b"Authorization: Bearer " + real])
+        self.assertEqual(ok, 200)
+
+    def test_negative_content_length_is_400_at_once(self):
+        start = time.monotonic()
+        self.assertEqual(self.post_raw(b"-1", timeout=2), 400)
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_content_length_not_a_plain_integer_is_400(self):
+        for value in (b"abc", b"", b"+5", b"1.5", b"1_000", b"0x10", b"5, 5", b"\xb2"):
+            self.assertEqual(self.post_raw(value, timeout=2), 400, value)
+
+    def test_declared_body_over_limit_is_413(self):
+        # No body is sent: a server that tried to read it would run into the timeout.
+        for value in (str(server.MAX_BODY_BYTES + 1).encode(), b"9" * 5000):
+            self.assertEqual(self.post_raw(value, timeout=2), 413, value[:20])
+
+    def test_body_at_the_limit_is_read(self):
+        body = b" " * server.MAX_BODY_BYTES  # read in full, then refused as invalid JSON
+        self.assertEqual(self.post_raw(str(len(body)).encode(), body, timeout=60), 400)
+
+    def test_deeply_nested_json_is_400(self):
+        self.assert_rejected(b"[" * 100_000 + b"]" * 100_000, "recursion")
+
+    def test_stalled_client_is_disconnected(self):
+        """Takes about 30 s: it waits for the server's own timeout."""
+        start = time.monotonic()
+        with socket.create_connection(self.srv.server_address, timeout=40) as sock:
+            sock.sendall(b"GET /v1/stats HTTP/1.1\r\nHost: te")  # the headers never end
+            self.assertEqual(sock.recv(65536), b"")  # b"": closed by the server
+        waited = time.monotonic() - start
+        self.assertGreater(waited, 25)  # closed by the timeout, not at once
+        self.assertLess(waited, 40)
+        self.assertEqual(self.call("/v1/stats")[0], 200)
+
+    def assert_rejected(self, body, message):
+        before = json.loads(self.call("/v1/stats")[1])
+        code, reply = self.submit(body)
+        after = json.loads(self.call("/v1/stats")[1])
+        self.assertEqual(code, 400)
+        self.assertRegex(reply["error"], message)
+        self.assertLess(len(reply["error"]), 100)
+        self.assertEqual(after["rejected"], before["rejected"] + 1)
+        self.assertEqual(after["accepted"], before["accepted"])
+        self.assertEqual(after["failed"], before["failed"])
+
+    def test_post_malformed_row(self):
+        self.assert_rejected(job_body([GOOD] * 31 + [MALFORMED]), r"examples\[31\]")
+        self.assert_rejected(job_body([GOOD] * 31 + [dict(GOOD, system=123)]),
+                             r"examples\[31\]: cannot be encoded")
+
+    def test_post_answers_cut_by_max_len(self):
+        self.assert_rejected(job_body([CUT] * 32), "no example has an answer token")
+        self.assert_rejected(job_body([GOOD] * 31 + [CUT]), r"examples\[31\]: no answer token")
+
+    def test_post_other_bad_requests(self):
+        for body in ({"tier": "x"}, b"not json", [1, 2], job_body([GOOD] * 31)):
+            self.assertEqual(self.call("/v1/jobs", body)[0], 400)
+
+    def with_targets(self, targets):
+        body = job_body()
+        body["lora"]["targets"] = targets
+        return body
+
+    def test_post_targets_nested_list(self):
+        for targets in ([["q_proj", "v_proj"]], ["q_proj", ["v_proj"]], ["q_proj", {}]):
+            self.assert_rejected(self.with_targets(targets), "lora.targets")
+
+    def test_post_targets_with_a_number(self):
+        self.assert_rejected(self.with_targets(["q_proj", 5]), "lora.targets")
+
+    def test_post_targets_allowed_sets(self):
+        for targets in sorted(server.ALLOWED_TARGETS):
+            code, job = self.submit(self.with_targets(list(targets)))
+            self.assertEqual(code, 200, targets)
+            self.assertEqual(self.wait(job)["status"], "done", targets)
+
+    def test_valid_job_delivers_adapter(self):
+        code, job = self.submit(job_body())
+        self.assertEqual(code, 200)
+        self.assertEqual(set(job), {"job_id", "token", "tier", "deadline"})
+        state = self.wait(job)
+        self.assertEqual(state["status"], "done")
+        self.assertEqual(state["done_steps"], state["total_steps"])
+        self.assertTrue(math.isfinite(state["loss"]))
+        code, data = self.call(f"/v1/jobs/{job['job_id']}/adapter", token=job["token"])
+        self.assertEqual(code, 200)
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            self.assertEqual(sorted(tar.getnames()), sorted(server.ADAPTER_FILES))
+
+    def test_409_and_404(self):
+        release = threading.Event()
+        real_train = trainer.train_one_job
+
+        def held_back(*args, **kwargs):  # keeps the job unfinished while we look at it
+            release.wait(60)
+            return real_train(*args, **kwargs)
+
+        with mock.patch.object(trainer, "train_one_job", held_back):
+            job = self.submit(job_body())[1]
+            path = f"/v1/jobs/{job['job_id']}"
+            try:
+                self.assertEqual(self.call(path + "/adapter", token=job["token"])[0], 409)
+                for url, token in ((path, "wrong"), (path, None), (path + "/adapter", "wrong"),
+                                   (path + "/adapter", None), ("/v1/jobs/missing", job["token"]),
+                                   ("/v1/other", job["token"])):
+                    self.assertEqual(self.call(url, token=token)[0], 404, (url, token))
+                # Sent without a body: the server answers this path without reading one, and
+                # closing a socket with unread data can reset it before the reply arrives.
+                self.assertEqual(self.raw("POST /v1/other HTTP/1.1"), 404)
+            finally:
+                release.set()
+                self.assertEqual(self.wait(job)["status"], "done")
+
+    def test_concurrent_submissions_during_training(self):
+        """Request threads and the worker use the tokenizer at the same time."""
+        with ThreadPoolExecutor(8) as pool:
+            replies = list(pool.map(self.submit, [job_body(epochs=1)] * 16))
+        self.assertEqual([code for code, _ in replies], [200] * 16)
+        self.assertEqual({self.wait(job)["status"] for _, job in replies}, {"done"})
+
+
+class Training(unittest.TestCase):
+    def assert_base_unchanged(self):
+        state = BASE.model.state_dict()
+        self.assertEqual(state.keys(), PRISTINE.keys())
+        for name, value in state.items():
+            self.assertTrue(torch.equal(value, PRISTINE[name]), name)
+        self.assertFalse(any(p.requires_grad for p in BASE.model.parameters()))
+
+    def train(self, body):
+        with tempfile.TemporaryDirectory() as out_dir:
+            trainer.train_one_job(server.validate(body), out_dir, base=BASE)
+            with open(os.path.join(out_dir, "adapter_model.safetensors"), "rb") as f:
+                data = f.read()
+        self.assert_base_unchanged()
+        return load(data)
+
+    def test_isolation_a_b_a(self):
+        job_a = job_body()
+        job_b = job_body([GOOD] * 40, seed=7, batch_size=5, epochs=1)
+        job_b["lora"] = {"r": 16, "alpha": 32, "targets": ["q_proj", "k_proj", "v_proj", "o_proj"]}
+        first = self.train(job_a)
+        self.train(job_b)
+        second = self.train(job_a)
+        self.assertEqual(first.keys(), second.keys())
+        for name in first:
+            self.assertTrue(torch.equal(first[name], second[name]), name)
+
+    def test_empty_step_has_zero_gradient_and_still_moves_weights(self):
+        weight = torch.nn.Parameter(torch.ones(3))
+        model = torch.nn.Module()
+        model.weight = weight
+        cut = trainer.encode_examples([CUT], BASE.tokenizer, 128)
+        loss, scale = trainer.backward_step(model, cut, 0, "cpu", 1024.0)
+        self.assertIsNone(loss)
+        self.assertEqual(scale, 1024.0)
+        self.assertTrue(torch.equal(weight.grad, torch.zeros(3)))
+        torch.optim.AdamW([weight], lr=0.1, weight_decay=0.01).step()
+        self.assertTrue(torch.all(weight < 1))  # weight decay was applied
+
+    def test_job_with_empty_steps_reaches_done(self):
+        """POST rejects such data, so the job goes to the worker function directly."""
+        # batch_size 1: each of the 8 cut rows is a step of its own without answer tokens.
+        job = server.validate(job_body([GOOD] * 24 + [CUT] * 8, batch_size=1, epochs=2))
+        order = trainer.step_batches(32, 1, 2, job["train"]["seed"])
+        empty = [indices[0] >= 24 for indices in order]
+        self.assertEqual(sum(empty), 16)
+
+        reports, optimizer_steps = [], []
+        real_train, real_step = trainer.train_one_job, torch.optim.AdamW.step
+
+        def recording_train(*args, on_step, **kwargs):
+            def record(done, loss):
+                reports.append((done, loss))
+                on_step(done, loss)
+            return real_train(*args, on_step=record, **kwargs)
+
+        def counting_step(self, *args, **kwargs):
+            optimizer_steps.append(1)
+            return real_step(self, *args, **kwargs)
+
+        server.JOBS["empty-steps"] = {"status": "queued", "done_steps": 0, "loss": None,
+                                      "total_steps": job["total_steps"]}
+        self.addCleanup(server.JOBS.pop, "empty-steps")
+        with mock.patch.object(trainer, "train_one_job", recording_train), \
+                mock.patch.object(torch.optim.AdamW, "step", counting_step):
+            server._run_job("empty-steps", job, BASE)
+
+        state = server.JOBS["empty-steps"]
+        self.assertEqual(state["status"], "done")
+        self.assertEqual(state["done_steps"], state["total_steps"])
+        self.assertEqual(len(optimizer_steps), job["total_steps"])
+        self.assertEqual([done for done, _ in reports], list(range(1, job["total_steps"] + 1)))
+        previous = None
+        for is_empty, (_, loss) in zip(empty, reports):
+            if is_empty:
+                self.assertEqual(loss, previous)  # the last defined loss is repeated
+            else:
+                self.assertTrue(math.isfinite(loss))
+            previous = loss
+        self.assertTrue(math.isfinite(state["loss"]))
+        with tarfile.open(fileobj=io.BytesIO(state["adapter"])) as tar:
+            weights = tar.extractfile("adapter_model.safetensors").read()
+        self.assertTrue(all(torch.isfinite(v).all() for v in load(weights).values()))
+        self.assert_base_unchanged()
+
+    def test_trainer_still_refuses_a_dataset_without_answers(self):
+        with self.assertRaisesRegex(ValueError, "no example has an answer token"):
+            self.train(job_body([CUT] * 32))
+        self.assert_base_unchanged()
+
+
+class SmokeScript(unittest.TestCase):
+    def test_check_single_tiny(self):
+        result = subprocess.run([sys.executable, os.path.join(REPO, "check_single.py"), "--tiny"],
+                                capture_output=True, text=True, timeout=600)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("mean answer-token loss after training", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

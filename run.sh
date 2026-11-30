@@ -26,5 +26,8 @@ if [ "${SKIP_MODEL:-0}" != "1" ]; then
   $PY -c "from huggingface_hub import snapshot_download; snapshot_download('Qwen/Qwen3-0.6B')"
 fi
 
-# 5. Start the service. exec keeps this PID so the harness can stop the whole process group.
+# 5. No network from here on: the libraries may only read the local cache.
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+
+# 6. Start the service. exec keeps this PID so the harness can stop the whole process group.
 exec $PY -u "$HERE/server.py"
