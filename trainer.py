@@ -1,4 +1,7 @@
-"""Trains one LoRA adapter on the frozen base model (brief sections 1.3 and 1.4).
+"""Trains LoRA adapters on the frozen base model (brief sections 1.3 and 1.4).
+
+train_one_job trains one adapter (the default). train_job_group trains the adapters of several
+jobs in shared forward passes (see batched_lora.py), with the same math for each job.
 
 Labels come from soup-cli, so tokenisation and loss masking are the same as the reference.
 """
@@ -15,6 +18,8 @@ from soup_cli.data.loss_mask import (NoCausalLossTargetError, build_assistant_on
                                      ensure_causal_loss_target)
 from torch.utils.checkpoint import checkpoint
 from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from batched_lora import AdapterStack
 
 MODEL_ID = "Qwen/Qwen3-0.6B"
 IGNORE_INDEX = -100
@@ -137,6 +142,11 @@ def answer_loss_sum(model, examples, pad_id, device):
     causal_lm = model.get_base_model() if hasattr(model, "get_base_model") else model
     hidden = causal_lm.model(input_ids=input_ids, attention_mask=attention_mask,
                              use_cache=False).last_hidden_state
+    return _head_loss_sum(causal_lm, hidden, labels)
+
+
+def _head_loss_sum(causal_lm, hidden, labels):
+    """SUM of the cross-entropy over the answer tokens of these rows of the body's output."""
     # The hidden state at position t predicts the token at position t + 1.
     targets = labels[:, 1:]
     is_answer = targets != IGNORE_INDEX
@@ -191,6 +201,28 @@ def backward_step(model, batch, pad_id, device, loss_scale, micro_batch_size=MIC
     raise FloatingPointError("non-finite gradients even without loss scaling")
 
 
+def _training_examples(job, base):
+    examples = encode_examples(job["examples"], base.tokenizer, job["train"]["max_len"])
+    if count_answer_tokens(examples) == 0:  # defensive: check_examples rejects this earlier
+        raise ValueError("no example has an answer token left within max_len")
+    return examples
+
+
+def _lora_config(job):
+    lora = job["lora"]
+    return LoraConfig(r=lora["r"], lora_alpha=lora["alpha"], target_modules=list(lora["targets"]),
+                      lora_dropout=0.0, bias="none", task_type="CAUSAL_LM")
+
+
+def _optimizer(params, lr):
+    return torch.optim.AdamW(params, lr=lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01)
+
+
+def _save_adapter(model, out_dir):
+    # save_embedding_layers=False: LoRA never touches them, and "auto" may query the Hub.
+    model.save_pretrained(out_dir, safe_serialization=True, save_embedding_layers=False)
+
+
 def train_one_job(job, out_dir, base=None, on_step=None):
     """Train one adapter from scratch and write it to out_dir in PEFT format.
 
@@ -200,14 +232,11 @@ def train_one_job(job, out_dir, base=None, on_step=None):
     concurrent calls must each have their own base.
     """
     base = base or load_base()
-    lora, train = job["lora"], job["train"]
-    examples = encode_examples(job["examples"], base.tokenizer, train["max_len"])
-    if count_answer_tokens(examples) == 0:  # defensive: check_examples rejects this earlier
-        raise ValueError("no example has an answer token left within max_len")
+    train = job["train"]
+    examples = _training_examples(job, base)
     pad_id = base.tokenizer.pad_token_id or 0  # padded positions are masked, any id works
 
-    config = LoraConfig(r=lora["r"], lora_alpha=lora["alpha"], target_modules=list(lora["targets"]),
-                        lora_dropout=0.0, bias="none", task_type="CAUSAL_LM")
+    config = _lora_config(job)
     with LORA_INIT_LOCK:
         torch.manual_seed(train["seed"])  # fixes the LoRA initialisation
         model = get_peft_model(base.model, config)  # new LoRA weights, PEFT default init
@@ -215,8 +244,7 @@ def train_one_job(job, out_dir, base=None, on_step=None):
         params = [p for p in model.parameters() if p.requires_grad]  # LoRA only
         for p in params:
             p.data = p.data.float()  # LoRA weights and AdamW states stay in fp32
-        optimizer = torch.optim.AdamW(params, lr=train["lr"], betas=(0.9, 0.999),
-                                      eps=1e-8, weight_decay=0.01)
+        optimizer = _optimizer(params, train["lr"])
         model.train()
         loss, loss_scale = None, INITIAL_LOSS_SCALE
         batches = step_batches(len(examples), train["batch_size"], train["epochs"], train["seed"])
@@ -229,8 +257,177 @@ def train_one_job(job, out_dir, base=None, on_step=None):
                 loss = step_loss
             if on_step:
                 on_step(step, loss)
-        # save_embedding_layers=False: LoRA never touches them, and "auto" may query the Hub.
-        model.save_pretrained(out_dir, safe_serialization=True, save_embedding_layers=False)
+        _save_adapter(model, out_dir)
         return loss
     finally:
         model.unload()  # remove this job's LoRA layers: the next job gets a clean base
+
+
+class _Member:
+    """The state of one job in a group: everything that train_one_job keeps for its job."""
+
+    def __init__(self, index, job, out_dir, base):
+        train = job["train"]
+        self.index, self.out_dir = index, out_dir
+        self.examples = _training_examples(job, base)
+        self.config = _lora_config(job)
+        self.adapter = _initial_adapter(base, self.config, train["seed"])
+        # The order of model.parameters() in train_one_job: module by module, A before B.
+        self.params = [p for a, b, _ in self.adapter.values() for p in (a, b)]
+        self.optimizer = _optimizer(self.params, train["lr"])
+        self.batches = step_batches(len(self.examples), train["batch_size"], train["epochs"],
+                                    train["seed"])
+        self.loss_scale = INITIAL_LOSS_SCALE
+        self.loss = None  # of the latest step that had one
+
+
+def _peft_lora_layers(model):
+    """(name in the plain base model, PEFT LoRA layer), in the order of the model."""
+    return [(name, module) for name, module in model.get_base_model().named_modules()
+            if hasattr(module, "lora_A")]
+
+
+def _initial_adapter(base, config, seed):
+    """{module name: (A, B, scaling)} with the starting weights of train_one_job, in fp32.
+
+    PEFT creates them after the same seed. They are copied out of the model before its LoRA
+    layers are removed again.
+    """
+    with LORA_INIT_LOCK:
+        torch.manual_seed(seed)
+        model = get_peft_model(base.model, config)
+        try:
+            adapter = {}
+            for name, layer in _peft_lora_layers(model):
+                a, b = (torch.nn.Parameter(side["default"].weight.detach().float().clone())
+                        for side in (layer.lora_A, layer.lora_B))
+                adapter[name] = (a, b, layer.scaling["default"])
+            return adapter
+        finally:
+            model.unload()
+
+
+def _save_member(base, member):
+    """Write the adapter the way train_one_job does. The base must have no batched layers."""
+    with LORA_INIT_LOCK:  # PEFT draws initial weights, which are overwritten just below
+        model = get_peft_model(base.model, member.config)
+    try:
+        for name, layer in _peft_lora_layers(model):
+            a, b, _ = member.adapter[name]
+            layer.lora_A["default"].weight.data = a.detach()
+            layer.lora_B["default"].weight.data = b.detach()
+        _save_adapter(model, member.out_dir)
+    finally:
+        model.unload()
+
+
+def group_backward_step(stack, work, pad_id, device, micro_batch_size=MICRO_BATCH_SIZE):
+    """backward_step for several jobs at once. work is a list of (member, step batch).
+
+    Pass number i runs the body once over micro-batch i of every job, so a step takes as many
+    forward passes as its largest job needs. Each job's loss is divided by that job's own
+    answer-token count and multiplied by that job's own loss scale. If a job's gradients
+    overflow, only that job is recomputed with a smaller scale.
+
+    Returns ({index: step loss or None}, [members without finite gradients at any scale]).
+    """
+    causal_lm = stack.model
+    losses, failed, pending = {}, [], []
+    for member, batch in work:
+        n_tokens = count_answer_tokens(batch)
+        if n_tokens == 0:  # as in backward_step: no loss, a real zero gradient
+            for p in member.params:
+                p.grad = torch.zeros_like(p)
+            losses[member.index] = None
+        else:
+            pending.append((member, batch, n_tokens))
+    while pending:
+        for member, _, _ in pending:
+            for p in member.params:
+                p.grad = None
+        totals = {member.index: 0.0 for member, _, _ in pending}
+        for start in range(0, max(len(batch) for _, batch, _ in pending), micro_batch_size):
+            parts = [(member, batch[start:start + micro_batch_size], n_tokens)
+                     for member, batch, n_tokens in pending]
+            parts = [part for part in parts if count_answer_tokens(part[1])]
+            if not parts:
+                continue
+            rows = [row for _, micro, _ in parts for row in micro]
+            input_ids = _pad([ex["input_ids"] for ex in rows], pad_id, device)
+            attention_mask = _pad([ex["attention_mask"] for ex in rows], 0, device)
+            labels = _pad([ex["labels"] for ex in rows], IGNORE_INDEX, device)
+            sizes = [len(micro) for _, micro, _ in parts]
+            row_slot = torch.tensor([slot for slot, size in enumerate(sizes)
+                                     for _ in range(size)], device=device)
+            with stack.rows([member.adapter for member, _, _ in parts], row_slot):
+                hidden = causal_lm.model(input_ids=input_ids, attention_mask=attention_mask,
+                                         use_cache=False).last_hidden_state
+            sums = [_head_loss_sum(causal_lm, job_hidden, job_labels)
+                    for job_hidden, job_labels in zip(hidden.split(sizes), labels.split(sizes))]
+            torch.stack([loss_sum * (member.loss_scale / n_tokens)
+                         for loss_sum, (member, _, n_tokens) in zip(sums, parts)]).sum().backward()
+            for loss_sum, (member, _, _) in zip(sums, parts):
+                totals[member.index] += loss_sum.item()
+        retry = []
+        for member, batch, n_tokens in pending:
+            for p in member.params:
+                p.grad.div_(member.loss_scale)
+            if all(torch.isfinite(p.grad).all() for p in member.params):
+                losses[member.index] = totals[member.index] / n_tokens
+                continue
+            member.loss_scale /= 2
+            if member.loss_scale >= 1:
+                retry.append((member, batch, n_tokens))
+            else:
+                failed.append(member)
+        pending = retry
+    return losses, failed
+
+
+def train_job_group(jobs, out_dirs, base, on_step=None, on_done=None, on_failed=None):
+    """Train the adapters of several jobs in shared forward passes of one base model.
+
+    Job i is written to out_dirs[i]. on_step(i, done_steps, loss) is called after each of its
+    steps, on_done(i, loss) as soon as its adapter is written: a job with fewer steps does not
+    wait for the others. A job without finite gradients at any loss scale is dropped,
+    on_failed(i, error) is called and the others continue. Any other error is raised and ends
+    the whole group: jobs for which neither callback was called have no result.
+
+    Returns the last loss of each job, in order (None for a dropped job). It temporarily
+    replaces layers of the base model, so concurrent calls must each have their own base.
+    """
+    members = [_Member(i, job, out_dir, base)
+               for i, (job, out_dir) in enumerate(zip(jobs, out_dirs, strict=True))]
+    pad_id = base.tokenizer.pad_token_id or 0
+    results = [None] * len(members)
+    stack = AdapterStack(base.model, {name for m in members for name in m.adapter})
+    try:
+        stack.install()
+        base.model.train()
+        active, step = list(members), 0
+        while active:
+            step += 1
+            work = [(m, [m.examples[i] for i in m.batches[step - 1]]) for m in active]
+            losses, failed = group_backward_step(stack, work, pad_id, base.device)
+            for member in failed:
+                active.remove(member)
+                if on_failed:
+                    on_failed(member.index, FloatingPointError(
+                        "non-finite gradients even without loss scaling"))
+            for member in list(active):
+                torch.nn.utils.clip_grad_norm_(member.params, 1.0)  # this job's norm only
+                member.optimizer.step()  # every step is taken, also one with a zero gradient
+                if losses[member.index] is not None:
+                    member.loss = losses[member.index]
+                if on_step:
+                    on_step(member.index, step, member.loss)
+                if step == len(member.batches):
+                    with stack.removed():
+                        _save_member(base, member)
+                    results[member.index] = member.loss
+                    active.remove(member)
+                    if on_done:
+                        on_done(member.index, member.loss)
+        return results
+    finally:
+        stack.remove()
