@@ -2,8 +2,9 @@
 
     python scripts/smoke_2gpu.py --server-log server.log
 
-Submits two fast jobs at the same time and then one batch job, follows them until they end,
-samples nvidia-smi meanwhile and downloads the adapters. Standard library only.
+Submits two fast jobs and one worst-case batch job (the largest LoRA the API allows) at the
+same time and then one more batch job, follows them until they end, samples nvidia-smi
+meanwhile and downloads the adapters. Standard library only.
 It does not start the server. Exit code 0: every job is done and its adapter was downloaded.
 """
 import argparse
@@ -24,6 +25,7 @@ import urllib.request
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POLL_S = 0.25
 N_EXAMPLES, BATCH_SIZE, MAX_LEN = 320, 16, 1024
+WORST_SEED, WORST_R = 404, 64  # r = 64 is the largest the API accepts
 NVIDIA_CSV = os.path.join("stand-out-smoke", "nvidia.csv")
 NVIDIA_CMD = ["nvidia-smi", "--query-gpu=index,memory.used,utilization.gpu", "--format=csv",
               "-l", "2"]
@@ -52,15 +54,29 @@ def payload_builder():
     return load_function(os.path.join("tests", "test_service.py"), "job_body", namespace)
 
 
+def largest_targets():
+    """The longest set in server.ALLOWED_TARGETS, in the order the server expects."""
+    with open(os.path.join(REPO, "server.py"), encoding="utf-8") as f:
+        tree = ast.parse(f.read(), "server.py")
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+                getattr(target, "id", None) == "ALLOWED_TARGETS" for target in node.targets):
+            return list(max(ast.literal_eval(node.value), key=len))
+    raise RuntimeError("server.py: ALLOWED_TARGETS not found")
+
+
 def build_jobs(repeat):
     """The builder sets the format. Its record fields are kept; only the texts are longer."""
     job_body = payload_builder()
     jobs = []
-    for tier, seed in (("fast", 101), ("fast", 202), ("batch", 303)):
+    for tier, seed in (("fast", 101), ("fast", 202), ("batch", WORST_SEED), ("batch", 303)):
         examples = [{"instruction": f"Item {seed}-{i}. " + FILLER * repeat + "What is next?",
                      "output": f"The answer is {2 * i}. " + FILLER * min(repeat, 5)}
                     for i in range(N_EXAMPLES)]
         body = job_body(examples, batch_size=BATCH_SIZE, max_len=MAX_LEN, seed=seed)
+        if seed == WORST_SEED:
+            body["lora"] = dict(body["lora"], r=WORST_R, alpha=2 * WORST_R,
+                                targets=largest_targets())
         jobs.append(dict(body, tier=tier))  # the tests set the tier the same way
     return jobs
 
@@ -114,8 +130,9 @@ def submit(url, record, body, start, t0):
 
 
 def submit_all(url, bodies, records, t0):
-    """The two fast jobs at the same time, then the batch job once both are accepted."""
-    for group in ((0, 1), (2,)):
+    """The two fast jobs and the worst case at the same time, then the last batch job once
+    all three have had their reply."""
+    for group in ((0, 1, 2), (3,)):
         start = threading.Barrier(len(group))
         threads = [threading.Thread(target=submit, args=(url, records[i], bodies[i], start, t0),
                                     daemon=True) for i in group]
@@ -164,6 +181,24 @@ def start_nvidia_smi():
         out.write(f"nvidia-smi did not start: {error}\n")
         out.close()
         return None, None
+
+
+def sample_rows():
+    """Data rows that are in the file so far (they start with the GPU index)."""
+    return sum(line[:1].isdigit() for line in read_log(NVIDIA_CSV))
+
+
+def wait_for_sample(process, timeout_s=15):
+    """Wait for a new row in the file. Called before the first job and after the last one, so
+    that the samples enclose every job's whole run."""
+    if process is None:
+        return False
+    before, deadline = sample_rows(), time.monotonic() + timeout_s
+    while time.monotonic() < deadline and process.poll() is None:
+        if sample_rows() > before:
+            return True
+        time.sleep(POLL_S)
+    return False
 
 
 def stop_nvidia_smi(process, out):
@@ -218,6 +253,28 @@ def print_summary(records):
               "to a worker only when that job fails.")
 
 
+def report_worst_case(records):
+    """Peak memory and the overlap that really happened: the server decides which of the
+    jobs sent together start first, so an overlap with a fast job is not guaranteed."""
+    worst = next(r for r in records if r["seed"] == WORST_SEED)
+    print(f"\nworst-case job (seed {WORST_SEED}, r={WORST_R}): {worst.get('job_id', '-')}")
+    # The server logs memory only after the base load, never the peak of a job.
+    print("peak memory: see nvidia.csv")
+    overlaps, with_fast = [], False
+    for other in records:
+        if other is worst or not all(k in r for r in (worst, other)
+                                     for k in ("running_s", "done_s")):
+            continue
+        shared = (min(worst["done_s"], other["done_s"])
+                  - max(worst["running_s"], other["running_s"]))
+        if shared > 0:
+            overlaps.append(f"{other['job_id']} ({other['tier']}) {shared:.2f} s")
+            with_fast = with_fast or other["tier"] == "fast"
+    print("ran at the same time as (seen by polling): " + (", ".join(overlaps) or "no job"))
+    if not with_fast:
+        print("WARNING: no overlap with a fast job was seen in this run")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -253,12 +310,17 @@ def main():
 
     nvidia, nvidia_out = start_nvidia_smi()
     try:
+        if not wait_for_sample(nvidia):
+            print("WARNING: no nvidia-smi sample before the first job", flush=True)
         t0 = time.monotonic()
         submitter = threading.Thread(target=submit_all, args=(args.url, bodies, records, t0),
                                      daemon=True)
         submitter.start()
         if not poll(args.url, records, submitter, t0, args.timeout):
             print(f"ERROR: not all jobs ended within {args.timeout:.0f} s", flush=True)
+        if not wait_for_sample(nvidia):
+            print("WARNING: no nvidia-smi sample after the last poll; nvidia.csv may not "
+                  "cover the end of the run", flush=True)
     finally:
         stop_nvidia_smi(nvidia, nvidia_out)
 
@@ -271,6 +333,7 @@ def main():
     for record in records:
         record["device"] = device_of(record, log_lines)
     print_summary(records)
+    report_worst_case(records)
 
     summary = os.path.join(out_dir, "summary.json")
     with open(summary, "w", encoding="utf-8") as f:
