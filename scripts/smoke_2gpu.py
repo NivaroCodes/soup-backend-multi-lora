@@ -6,6 +6,14 @@ Submits two fast jobs and one worst-case batch job (the largest LoRA the API all
 same time and then one more batch job, follows them until they end, samples nvidia-smi
 meanwhile and downloads the adapters. Standard library only.
 It does not start the server. Exit code 0: every job is done and its adapter was downloaded.
+
+    python scripts/smoke_2gpu.py --group-worst --server-log server.log
+
+--group-worst instead submits four worst-case batch jobs at the same time (r=64, all seven
+targets, batch_size 2, max_len 1024, 320 examples) and prints the peak GPU memory. Jobs can
+only share forward passes on a server started with SOUP_BATCHED=1, and the server decides
+which of them it groups: the API does not say, and the script cannot force it. The exit code
+means the same as above. It does not say that the jobs were trained as a group.
 """
 import argparse
 import ast
@@ -29,6 +37,11 @@ LARGE = {"batch_size": 2, "max_len": 1024}
 SHORT = {"batch_size": 16, "max_len": 128}
 SHORT_REPEAT = 3  # at most this many filler sentences, so that the answers fit in 128 tokens
 WORST_SEED, WORST_R = 404, 64  # r = 64 is the largest the API accepts
+GROUP_SEEDS = (601, 602, 603, 604)
+# --group-worst: with the default --repeat, instruction plus answer should be longer than 1024
+# tokens, so that every row is cut to exactly max_len, with part of the answer still inside.
+GROUP_ANSWER_REPEAT = 40
+RELOAD_LINE = "reloading the base model"  # the server prints it after a failed job or group
 NVIDIA_CSV = os.path.join("stand-out-smoke", "nvidia.csv")
 NVIDIA_CMD = ["nvidia-smi", "--query-gpu=index,memory.used,utilization.gpu", "--format=csv",
               "-l", "2"]
@@ -68,6 +81,24 @@ def largest_targets():
     raise RuntimeError("server.py: ALLOWED_TARGETS not found")
 
 
+def make_worst(body):
+    """The largest LoRA the API accepts."""
+    body["lora"] = dict(body["lora"], r=WORST_R, alpha=2 * WORST_R, targets=largest_targets())
+
+
+def build_group_jobs(repeat):
+    job_body = payload_builder()
+    jobs = []
+    for seed in GROUP_SEEDS:
+        examples = [{"instruction": f"Item {seed}-{i}. " + FILLER * repeat + "What is next?",
+                     "output": f"The answer is {2 * i}. " + FILLER * GROUP_ANSWER_REPEAT}
+                    for i in range(N_EXAMPLES)]
+        body = job_body(examples, seed=seed, **LARGE)
+        make_worst(body)
+        jobs.append(dict(body, tier="batch"))
+    return jobs
+
+
 def build_jobs(repeat):
     """The builder sets the format. Its record fields are kept; only the texts are longer."""
     job_body = payload_builder()
@@ -80,8 +111,7 @@ def build_jobs(repeat):
                     for i in range(N_EXAMPLES)]
         body = job_body(examples, seed=seed, **size)
         if seed == WORST_SEED:
-            body["lora"] = dict(body["lora"], r=WORST_R, alpha=2 * WORST_R,
-                                targets=largest_targets())
+            make_worst(body)
         jobs.append(dict(body, tier=tier))  # the tests set the tier the same way
     return jobs
 
@@ -134,10 +164,10 @@ def submit(url, record, body, start, t0):
         print(f"POST failed ({code}): {data[:300].decode(errors='replace')}", flush=True)
 
 
-def submit_all(url, bodies, records, t0):
-    """The two fast jobs and the worst case at the same time, then the last batch job once
-    all three have had their reply."""
-    for group in ((0, 1, 2), (3,)):
+def submit_all(url, bodies, records, t0, waves):
+    """The jobs of one wave are sent at the same time, the next wave once all of them have had
+    their reply."""
+    for group in waves:
         start = threading.Barrier(len(group))
         threads = [threading.Thread(target=submit, args=(url, records[i], bodies[i], start, t0),
                                     daemon=True) for i in group]
@@ -160,6 +190,8 @@ def poll(url, records, submitter, t0, timeout_s):
                 continue
             state = json.loads(data)
             now = time.monotonic() - t0
+            if state["status"] == "queued" and record["status"] == "running":
+                record["requeued"] = True
             if state["status"] != record["status"]:
                 print(f"{now:8.2f}s  {record['job_id']}  {state['status']}", flush=True)
             record.update(status=state["status"], done_steps=state["done_steps"],
@@ -280,6 +312,59 @@ def report_worst_case(records):
         print("WARNING: no overlap with a fast job was seen in this run")
 
 
+def report_group(records, new_log_lines):
+    """Which jobs ran at the same time and for how long, and signs of a failed group."""
+    print("\nran at the same time (seen by polling; this is not proof of a shared pass):")
+    timed = [r for r in records if "running_s" in r and "done_s" in r]
+    shared_any = False
+    for i, first in enumerate(timed):
+        for second in timed[i + 1:]:
+            shared = (min(first["done_s"], second["done_s"])
+                      - max(first["running_s"], second["running_s"]))
+            if shared > 0:
+                shared_any = True
+                print(f"    {first['job_id']} (seed {first['seed']}) + {second['job_id']} "
+                      f"(seed {second['seed']}): {shared:.2f} s, first seen running "
+                      f"{abs(first['running_s'] - second['running_s']):.2f} s apart")
+    if not shared_any:
+        print("    no two jobs")
+    for r in timed:
+        print(f"    {r['job_id']} (seed {r['seed']}): {r['done_s'] - r['running_s']:.2f} s "
+              "from first seen running to the end")
+    # A job of a failed group is trained again alone and can still end as done.
+    requeued = [r["job_id"] for r in records if r.get("requeued")]
+    if requeued:
+        print("WARNING: went from running back to queued: " + ", ".join(requeued)
+              + ". A group failed; these results do not show that the group works.")
+    reloads = [line for line in new_log_lines if RELOAD_LINE in line]
+    if reloads:
+        print("WARNING: the server log shows base reloads during this run:")
+        print("\n".join("    " + line for line in reloads))
+
+
+def peak_memory(lines):
+    """{GPU index: (peak memory.used in MiB, number of samples)} from the nvidia-smi CSV."""
+    peaks = {}
+    for line in lines:
+        found = re.match(r"(\d+),\s*(\d+)\s*MiB", line)
+        if found:
+            gpu, used = int(found.group(1)), int(found.group(2))
+            peak, samples = peaks.get(gpu, (0, 0))
+            peaks[gpu] = (max(peak, used), samples + 1)
+    return peaks
+
+
+def report_peak_memory():
+    peaks = peak_memory(read_log(NVIDIA_CSV))
+    if not peaks:
+        print("peak GPU memory: no samples in nvidia.csv")
+        return
+    print(f"peak GPU memory (memory.used of the whole device, sampled every {NVIDIA_CMD[-1]} s, "
+          "so a shorter spike can be missed):")
+    for gpu, (peak, samples) in sorted(peaks.items()):
+        print(f"    GPU {gpu}: {peak} MiB ({samples} samples)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -289,6 +374,9 @@ def main():
     parser.add_argument("--repeat", type=int, default=80,
                         help="filler sentences per instruction in the max_len 1024 jobs")
     parser.add_argument("--timeout", type=float, default=1800, help="seconds for all jobs")
+    parser.add_argument("--group-worst", action="store_true",
+                        help="send four worst-case batch jobs at the same time and print the "
+                             "peak GPU memory")
     args = parser.parse_args()
 
     code, data = request(args.url + "/v1/stats", timeout=10)
@@ -309,7 +397,11 @@ def main():
     out_dir = ("/kaggle/working/smoke-out" if os.environ.get("SMOKE_OUT")
                else os.path.abspath("smoke-out"))
     os.makedirs(out_dir, exist_ok=True)
-    bodies = build_jobs(args.repeat)
+    if args.group_worst:
+        bodies, waves = build_group_jobs(args.repeat), ((0, 1, 2, 3),)
+    else:
+        bodies, waves = build_jobs(args.repeat), ((0, 1, 2), (3,))
+    log_start = len(read_log(args.server_log))  # later lines belong to this run
     records = [{"tier": body["tier"], "seed": body["train"]["seed"], "status": "not sent"}
                for body in bodies]
 
@@ -318,7 +410,7 @@ def main():
         if not wait_for_sample(nvidia):
             print("WARNING: no nvidia-smi sample before the first job", flush=True)
         t0 = time.monotonic()
-        submitter = threading.Thread(target=submit_all, args=(args.url, bodies, records, t0),
+        submitter = threading.Thread(target=submit_all, args=(args.url, bodies, records, t0, waves),
                                      daemon=True)
         submitter.start()
         if not poll(args.url, records, submitter, t0, args.timeout):
@@ -338,7 +430,11 @@ def main():
     for record in records:
         record["device"] = device_of(record, log_lines)
     print_summary(records)
-    report_worst_case(records)
+    if args.group_worst:
+        report_group(records, log_lines[log_start:])
+        report_peak_memory()
+    else:
+        report_worst_case(records)
 
     summary = os.path.join(out_dir, "summary.json")
     with open(summary, "w", encoding="utf-8") as f:
