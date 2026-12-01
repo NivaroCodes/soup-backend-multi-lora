@@ -4,6 +4,7 @@ Milestone 2a: one worker thread per CUDA device, each with its own copy of the f
 model, trains one job at a time (see trainer.py). A free worker takes the queued fast-tier job
 that arrived first or, if no fast job waits, the batch job that arrived first.
 """
+import gc
 import io
 import itertools
 import json
@@ -107,7 +108,14 @@ def _tar_adapter(adapter_dir):
     return buf.getvalue()
 
 
+def _mark_failed(job_id):
+    with LOCK:
+        JOBS[job_id]["status"] = "failed"
+        STATS["failed"] += 1
+
+
 def _run_job(job_id, job, base):
+    """Train one job and record the outcome. Returns False if the job failed."""
     from trainer import train_one_job  # imported here so the API does not need torch to load
 
     def on_step(done_steps, loss):
@@ -120,21 +128,63 @@ def _run_job(job_id, job, base):
         with tempfile.TemporaryDirectory() as out_dir:
             train_one_job(job, out_dir, base=base, on_step=on_step)
             adapter = _tar_adapter(out_dir)
-    except Exception:  # one bad job must not stop the worker
+    except BaseException:  # one bad job must not stop the worker, whatever it raises
         traceback.print_exc()
-        with LOCK:
-            JOBS[job_id]["status"] = "failed"
-            STATS["failed"] += 1
-        return
+        _mark_failed(job_id)
+        return False
     with LOCK:
         JOBS[job_id].update(status="done", done_at=time.time(), adapter=adapter)
         STATS["done"] += 1
+    return True
 
 
-def _worker(jobs, base):
+def _load_clean_base(model_path, device):
+    """Load a replacement for a base that the caller no longer references."""
+    import trainer
+
+    gc.collect()  # frees the old model if reference cycles still hold it
+    if device.type == "cuda":
+        import torch
+        torch.cuda.empty_cache()
+    # from_pretrained changes torch's default dtype and init functions for the whole process,
+    # so it must not overlap the other worker's LoRA initialisation (or its reload).
+    with trainer.LORA_INIT_LOCK:
+        return trainer.load_base(model_path, device=device)
+
+
+def _worker(srv, slot):
+    name = threading.current_thread().name
+    # pop(): Thread keeps its arguments while it runs, and they must not keep the model alive.
+    base = slot.pop()
     while True:
-        *_, job_id, job = jobs.get()
-        _run_job(job_id, job, base)
+        *_, job_id, job = srv.job_queue.get()
+        if _run_job(job_id, job, base):
+            continue
+        # A failed job may have left LoRA layers or other damage in the base: replace it.
+        model_path, device = base.model_path, base.device
+        if model_path is None:  # built by hand (test stubs): there is nothing to load it from
+            continue
+        print(f"{name}: job {job_id} failed, reloading the base model", flush=True)
+        base = None  # discarded before the load, so that two copies never occupy the device
+        try:
+            base = _load_clean_base(model_path, device)
+        except BaseException:
+            traceback.print_exc()
+            break
+        print(f"{name}: clean base model loaded", flush=True)
+
+    with LOCK:
+        srv.healthy_workers -= 1
+        remaining = srv.healthy_workers
+    print(f"{name}: UNHEALTHY, the base model reload failed; this worker takes no more jobs "
+          f"({remaining} healthy worker(s) left)", flush=True)
+    if remaining:
+        return  # the other workers take the queued jobs from the shared queue
+    # The last worker stays only to fail the queued and all later jobs: none may wait forever.
+    print("no healthy worker is left: queued and new jobs are marked failed", flush=True)
+    while True:
+        *_, job_id, _ = srv.job_queue.get()
+        _mark_failed(job_id)
 
 
 def create_job(body, tokenizer, jobs):
@@ -246,8 +296,9 @@ def make_server(bases, port=8000):
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     srv.tokenizer = bases[0].tokenizer  # used to check the examples of a submitted job
     srv.job_queue = queue.PriorityQueue()  # shared: a job goes to whichever worker is free
+    srv.healthy_workers = len(bases)
     for base in bases:
-        threading.Thread(target=_worker, args=(srv.job_queue, base),
+        threading.Thread(target=_worker, args=(srv, [base]),
                          name=f"worker-{base.device}", daemon=True).start()
     return srv
 

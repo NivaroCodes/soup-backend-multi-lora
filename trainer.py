@@ -5,6 +5,7 @@ Labels come from soup-cli, so tokenisation and loss masking are the same as the 
 import random
 import threading
 from dataclasses import dataclass
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
@@ -27,15 +28,18 @@ INITIAL_LOSS_SCALE = 1024.0
 TOKENIZER_LOCK = threading.Lock()
 # torch.manual_seed and the random LoRA initialisation use process-global generators. One
 # worker at a time, so that another job cannot reseed between a job's seed and its weights.
+# A base reload holds it too (see server._load_clean_base).
 LORA_INIT_LOCK = threading.Lock()
 
 
 @dataclass
 class Base:
-    """The frozen base model and its tokenizer. Loaded once and used by every job."""
+    """The frozen base model and its tokenizer. Used by every job of one worker until a job
+    fails; the worker then loads a new one from model_path."""
     model: torch.nn.Module
     tokenizer: object
     device: torch.device
+    model_path: Optional[str] = None  # set by load_base
 
 
 def training_devices():
@@ -52,7 +56,7 @@ def load_base(model_path=MODEL_ID, device=None):
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
     model = AutoModelForCausalLM.from_pretrained(model_path, dtype=dtype, local_files_only=True)
     model.requires_grad_(False)
-    return Base(model.to(device), tokenizer, device)
+    return Base(model.to(device), tokenizer, device, model_path)
 
 
 def encode_examples(examples, tokenizer, max_len):

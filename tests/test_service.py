@@ -16,6 +16,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
@@ -497,6 +498,166 @@ class Workers(unittest.TestCase):
             with mock.patch.object(torch.cuda, "is_available", return_value=count > 0), \
                     mock.patch.object(torch.cuda, "device_count", return_value=count):
                 self.assertEqual(trainer.training_devices(), expected)
+
+
+class Recovery(unittest.TestCase):
+    """What a worker does after a failed job."""
+
+    make_server = Workers.make_server
+    submit = Workers.submit
+    wait = Workers.wait
+    write_stub_adapter = staticmethod(Workers.write_stub_adapter)
+
+    @staticmethod
+    def lora_modules(model):
+        return [name for name, _ in model.named_modules() if "lora" in name]
+
+    @staticmethod
+    def weights(tar_bytes):
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes)) as tar:
+            return load(tar.extractfile("adapter_model.safetensors").read())
+
+    def wait_until(self, condition):
+        deadline = time.monotonic() + 30
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "condition not reached")
+            time.sleep(0.01)
+
+    def test_failure_inside_get_peft_model_does_not_reach_the_next_job(self):
+        """The real trainer and PEFT. The error is raised after the LoRA layers are in."""
+        with tempfile.TemporaryDirectory() as out_dir:
+            trainer.train_one_job(server.validate(job_body(seed=2)), out_dir, base=BASE)
+            alone = self.weights(server._tar_adapter(out_dir))
+
+        real_peft, real_train = trainer.get_peft_model, trainer.train_one_job
+        left_behind, before_each_job, old_models, old_alive = [], [], [], []
+
+        def failing_once(model, config):
+            wrapped = real_peft(model, config)
+            if not left_behind:
+                left_behind.append(self.lora_modules(model))
+                raise RuntimeError("stub: out of memory")
+            return wrapped
+
+        def watching_train(job, out_dir, base=None, on_step=None):
+            before_each_job.append(self.lora_modules(base.model))
+            if old_models:
+                old_alive.append(old_models[0]() is not None)
+            else:
+                old_models.append(weakref.ref(base.model))
+            return real_train(job, out_dir, base=base, on_step=on_step)
+
+        # No reference to the base is kept here: only then can it be seen to be freed.
+        srv = self.make_server(trainer.load_base(MODEL_PATH, device="cpu"))
+        with mock.patch.object(trainer, "get_peft_model", failing_once), \
+                mock.patch.object(trainer, "train_one_job", watching_train), \
+                mock.patch("traceback.print_exc"):
+            first, second = self.submit(srv, 1), self.submit(srv, 2)
+            self.assertEqual(self.wait(first, second), ["failed", "done"])
+
+        self.assertTrue(left_behind[0])  # the failure really left LoRA layers in the old base
+        self.assertEqual(before_each_job, [[], []])
+        self.assertEqual(old_alive, [False])  # discarded, not merely replaced
+        self.assertIsNone(server.JOBS[first]["adapter"])
+        got = self.weights(server.JOBS[second]["adapter"])
+        self.assertEqual(got.keys(), alone.keys())
+        for name in got:
+            self.assertTrue(torch.equal(got[name], alone[name]), name)
+        self.assertEqual(srv.healthy_workers, 1)
+
+    def test_failure_in_the_training_loop_reloads_on_the_same_device_under_the_lock(self):
+        real_load, real_step = trainer.load_base, torch.optim.AdamW.step
+        reloads, steps = [], []
+
+        def recording_load(path, device=None):
+            reloads.append((path, device, trainer.LORA_INIT_LOCK.locked(),
+                            threading.current_thread().name))
+            return real_load(path, device=device)
+
+        def failing_once(optimizer, *args, **kwargs):
+            steps.append(1)
+            if len(steps) == 1:
+                raise RuntimeError("stub: out of memory")
+            return real_step(optimizer, *args, **kwargs)
+
+        srv = self.make_server(trainer.load_base(MODEL_PATH, device="cpu"))
+        with mock.patch.object(trainer, "load_base", recording_load), \
+                mock.patch.object(torch.optim.AdamW, "step", failing_once), \
+                mock.patch("traceback.print_exc"):
+            states = self.wait(self.submit(srv, 1), self.submit(srv, 2))
+        self.assertEqual(states, ["failed", "done"])
+        self.assertEqual(reloads, [(MODEL_PATH, torch.device("cpu"), True, "worker-cpu")])
+
+    def loaded_stubs(self, count):
+        """Stub bases with a model path, so that a worker tries to reload them."""
+        return [trainer.Base(torch.nn.Module(), BASE.tokenizer, torch.device("cpu"), "stub")
+                for _ in range(count)]
+
+    def test_failed_reload_stops_one_worker_and_the_other_finishes(self):
+        both_inside, release = threading.Barrier(2), threading.Event()
+        used = {}
+
+        def stub(job, out_dir, base=None, on_step=None):
+            seed = job["train"]["seed"]
+            used[seed] = base
+            if seed in (1, 2):
+                both_inside.wait(10)  # one job on each worker
+            if seed == 1:
+                raise RuntimeError("stub failure")
+            if seed == 2:
+                release.wait(30)  # holds the healthy worker while the other one gives up
+            self.write_stub_adapter(out_dir)
+
+        srv = self.make_server(self.loaded_stubs(2))
+        with mock.patch.object(trainer, "train_one_job", stub), \
+                mock.patch.object(trainer, "load_base", side_effect=OSError("stub")) as reload, \
+                mock.patch("traceback.print_exc"), mock.patch("builtins.print") as log:
+            ids = [self.submit(srv, seed) for seed in (1, 2, 3, 4, 5)]
+            try:
+                self.wait_until(lambda: srv.healthy_workers == 1)
+                with server.LOCK:  # the unhealthy worker left the queued jobs alone
+                    self.assertEqual([server.JOBS[i]["status"] for i in ids[2:]], ["queued"] * 3)
+            finally:
+                release.set()
+            self.assertEqual(self.wait(*ids), ["failed"] + ["done"] * 4)
+        self.assertEqual(reload.call_count, 1)
+        for seed in (3, 4, 5):
+            self.assertIs(used[seed], used[2])
+        self.assertIsNot(used[1], used[2])
+        self.assertIn("UNHEALTHY", " ".join(str(call) for call in log.call_args_list))
+
+    def test_without_a_healthy_worker_queued_and_new_jobs_fail(self):
+        started, release, trained = threading.Event(), threading.Event(), []
+
+        def stub(job, out_dir, base=None, on_step=None):
+            trained.append(job["train"]["seed"])
+            started.set()
+            release.wait(30)
+            raise RuntimeError("stub failure")
+
+        srv = self.make_server(self.loaded_stubs(1))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)  # runs before server_close
+        failed_before = server.STATS["failed"]
+        with mock.patch.object(trainer, "train_one_job", stub), \
+                mock.patch.object(trainer, "load_base", side_effect=OSError("stub")), \
+                mock.patch("traceback.print_exc"), mock.patch("builtins.print"):
+            ids = [self.submit(srv, 1)]
+            try:
+                self.assertTrue(started.wait(10))
+                ids.append(self.submit(srv, 2))  # already queued when the worker gives up
+            finally:
+                release.set()
+            self.assertEqual(self.wait(*ids), ["failed"] * 2)
+            ids.append(self.submit(srv, 3))  # submitted afterwards
+            self.assertEqual(self.wait(*ids), ["failed"] * 3)
+        self.assertEqual(trained, [1])
+        self.assertEqual(srv.healthy_workers, 0)
+        self.assertEqual(server.STATS["failed"], failed_before + 3)
+        self.assertEqual([server.JOBS[i]["adapter"] for i in ids], [None] * 3)
+        url = f"http://127.0.0.1:{srv.server_address[1]}/v1/stats"
+        with urllib.request.urlopen(url, timeout=10) as response:  # the process still serves
+            self.assertEqual(response.status, 200)
 
 
 class SmokeScript(unittest.TestCase):

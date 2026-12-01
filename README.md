@@ -6,7 +6,7 @@ Competition: https://www.kaggle.com/competitions/soup-backend-multi-lora
 
 ## Status
 
-Milestone 2a: the job API works and trains real LoRA adapters. One worker per visible GPU, each with its own copy of the frozen base, trains one job at a time. Queued fast-tier jobs are taken before batch jobs, each tier in arrival order; a running job is never interrupted. The two-GPU path is not yet confirmed by a run on Kaggle. Sharing the base model between jobs on one GPU is not implemented yet.
+Milestone 2a: the job API works and trains real LoRA adapters. One worker per visible GPU, each with its own copy of the frozen base, trains one job at a time. Queued fast-tier jobs are taken before batch jobs, each tier in arrival order; a running job is never interrupted. After a failed job the worker reloads its base; if the reload fails, the worker stops taking jobs, and once no worker is left, jobs are marked failed. The two-GPU path is not yet confirmed by a run on Kaggle. Sharing the base model between jobs on one GPU is not implemented yet.
 
 ## Layout
 
