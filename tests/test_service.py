@@ -355,6 +355,150 @@ class Training(unittest.TestCase):
         self.assert_base_unchanged()
 
 
+class Workers(unittest.TestCase):
+    """The queue and the worker threads. All but one test replace the trainer with a stub."""
+
+    def make_server(self, bases):
+        srv = server.make_server(bases, port=0)
+        self.addCleanup(srv.server_close)
+        return srv
+
+    @staticmethod
+    def stub_bases(count):
+        # A stub trainer never touches the model, so a placeholder per worker is enough.
+        return [trainer.Base(torch.nn.Module(), BASE.tokenizer, torch.device("cpu"))
+                for _ in range(count)]
+
+    def submit(self, srv, seed, tier="fast"):
+        body = dict(job_body(seed=seed), tier=tier)
+        return server.create_job(body, srv.tokenizer, srv.job_queue)["job_id"]
+
+    def wait(self, *job_ids):
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            with server.LOCK:
+                states = [server.JOBS[job_id]["status"] for job_id in job_ids]
+            if all(state in ("done", "failed") for state in states):
+                return states
+            time.sleep(0.01)
+        self.fail(f"jobs did not finish: {states}")
+
+    @staticmethod
+    def write_stub_adapter(out_dir):
+        for name in server.ADAPTER_FILES:
+            with open(os.path.join(out_dir, name), "wb") as f:
+                f.write(b"stub")
+
+    def assert_pristine(self, base):
+        state = base.model.state_dict()
+        self.assertEqual(state.keys(), PRISTINE.keys())
+        for name, value in state.items():
+            self.assertTrue(torch.equal(value, PRISTINE[name]), name)
+
+    def test_two_workers_train_two_jobs_at_the_same_time(self):
+        both_inside = threading.Barrier(2)
+        used = []
+
+        def stub(job, out_dir, base=None, on_step=None):
+            both_inside.wait(10)  # breaks, and so fails the job, if the other never arrives
+            used.append(base)
+            self.write_stub_adapter(out_dir)
+
+        bases = self.stub_bases(2)
+        srv = self.make_server(bases)
+        with mock.patch.object(trainer, "train_one_job", stub):
+            states = self.wait(self.submit(srv, 1), self.submit(srv, 2, "batch"))
+        self.assertEqual(states, ["done", "done"])
+        self.assertEqual({id(base) for base in used}, {id(base) for base in bases})
+
+    def test_fast_jobs_run_before_batch_jobs_that_arrived_earlier(self):
+        started, release, order = threading.Event(), threading.Event(), []
+
+        def stub(job, out_dir, base=None, on_step=None):
+            order.append(job["train"]["seed"])
+            started.set()
+            release.wait(30)
+            self.write_stub_adapter(out_dir)
+
+        srv = self.make_server(self.stub_bases(1))
+        with mock.patch.object(trainer, "train_one_job", stub):
+            ids = [self.submit(srv, 0, "batch")]
+            try:
+                self.assertTrue(started.wait(10))  # the only worker is now busy
+                for seed, tier in ((1, "batch"), (2, "batch"), (3, "fast"), (4, "batch"),
+                                   (5, "fast")):
+                    ids.append(self.submit(srv, seed, tier))
+            finally:
+                release.set()
+                self.wait(*ids)
+        self.assertEqual(order, [0, 3, 5, 1, 2, 4])  # the running batch job is not interrupted
+
+    def test_failed_job_is_marked_failed_and_the_worker_continues(self):
+        def stub(job, out_dir, base=None, on_step=None):
+            if job["train"]["seed"] == 1:
+                raise RuntimeError("stub failure")
+            self.write_stub_adapter(out_dir)
+
+        srv = self.make_server(self.stub_bases(1))
+        failed_before = server.STATS["failed"]
+        with mock.patch.object(trainer, "train_one_job", stub), \
+                mock.patch("traceback.print_exc"):
+            states = self.wait(self.submit(srv, 1), self.submit(srv, 2))
+        self.assertEqual(states, ["failed", "done"])
+        self.assertEqual(server.STATS["failed"], failed_before + 1)
+
+    def test_concurrent_adapters_equal_those_trained_alone(self):
+        """Real trainer on the CPU. The delay after seeding lets the other job reseed the
+        global generator before the LoRA initialisation, if nothing prevents that."""
+        seeds = (11, 22)
+
+        def weights(tar_bytes):
+            with tarfile.open(fileobj=io.BytesIO(tar_bytes)) as tar:
+                return load(tar.extractfile("adapter_model.safetensors").read())
+
+        alone = []
+        for seed in seeds:
+            with tempfile.TemporaryDirectory() as out_dir:
+                trainer.train_one_job(server.validate(job_body(seed=seed)), out_dir, base=BASE)
+                alone.append(weights(server._tar_adapter(out_dir)))
+
+        both_inside = threading.Barrier(2)
+        real_train, real_seed = trainer.train_one_job, torch.manual_seed
+
+        def together(*args, **kwargs):
+            both_inside.wait(30)
+            return real_train(*args, **kwargs)
+
+        def slow_seed(seed):
+            result = real_seed(seed)
+            time.sleep(0.3)
+            return result
+
+        bases = [trainer.load_base(MODEL_PATH, device="cpu") for _ in seeds]
+        srv = self.make_server(bases)
+        with mock.patch.object(trainer, "train_one_job", together), \
+                mock.patch.object(torch, "manual_seed", slow_seed):
+            ids = [self.submit(srv, seed) for seed in seeds]
+            self.assertEqual(self.wait(*ids), ["done", "done"])
+        for job_id, expected in zip(ids, alone):
+            got = weights(server.JOBS[job_id]["adapter"])
+            self.assertEqual(got.keys(), expected.keys())
+            for name in got:
+                self.assertTrue(torch.equal(got[name], expected[name]), name)
+        for base in bases:  # unload() left every worker's base clean
+            self.assert_pristine(base)
+
+    def test_workers_must_not_share_a_base_model(self):
+        with self.assertRaisesRegex(ValueError, "own base model"):
+            server.make_server([BASE, BASE], port=0)
+
+    def test_training_devices(self):
+        for count, expected in ((0, ["cpu"]), (1, ["cuda:0"]), (2, ["cuda:0", "cuda:1"])):
+            with mock.patch.object(torch.cuda, "is_available", return_value=count > 0), \
+                    mock.patch.object(torch.cuda, "device_count", return_value=count):
+                self.assertEqual(trainer.training_devices(), expected)
+
+
 class SmokeScript(unittest.TestCase):
     def test_check_single_tiny(self):
         result = subprocess.run([sys.executable, os.path.join(REPO, "check_single.py"), "--tiny"],

@@ -1,8 +1,11 @@
 """Job API of the Soup backend (brief section 1.2).
 
-Milestone 1: one worker thread trains the queued jobs one at a time (see trainer.py).
+Milestone 2a: one worker thread per CUDA device, each with its own copy of the frozen base
+model, trains one job at a time (see trainer.py). A free worker takes the queued fast-tier job
+that arrived first or, if no fast job waits, the batch job that arrived first.
 """
 import io
+import itertools
 import json
 import os
 import queue
@@ -27,7 +30,8 @@ MAX_BODY_BYTES = 16 * 1024 * 1024  # not set by the brief: protects the server's
 LOCK = threading.Lock()
 JOBS = {}  # job_id -> dict(token, status, done_steps, total_steps, loss, done_at, adapter, tier)
 STATS = {"accepted": 0, "rejected": 0, "done": 0, "failed": 0}
-QUEUE = queue.Queue()  # (job_id, job) waiting for the worker
+TIER_PRIORITY = {"fast": 0, "batch": 1}  # lower is taken first
+ARRIVALS = itertools.count()  # arrival order of the submissions; unique, so there are no ties
 
 
 class BadJob(ValueError):
@@ -127,15 +131,16 @@ def _run_job(job_id, job, base):
         STATS["done"] += 1
 
 
-def _worker(base):
+def _worker(jobs, base):
     while True:
-        job_id, job = QUEUE.get()
+        *_, job_id, job = jobs.get()
         _run_job(job_id, job, base)
 
 
-def create_job(body, tokenizer):
+def create_job(body, tokenizer, jobs):
     from trainer import check_examples
 
+    arrival = next(ARRIVALS)  # taken before the checks, whose duration depends on the data
     job = validate(body)
     # Rejected here (400), not accepted and failed later: data that cannot be trained on.
     check_examples(job["examples"], tokenizer, job["train"]["max_len"])
@@ -146,7 +151,7 @@ def create_job(body, tokenizer):
                         "total_steps": job["total_steps"], "loss": None, "done_at": None,
                         "adapter": None, "tier": job["tier"]}
         STATS["accepted"] += 1
-    QUEUE.put((job_id, job))
+    jobs.put((TIER_PRIORITY[job["tier"]], arrival, job_id, job))
     return {"job_id": job_id, "token": token, "tier": job["tier"], "deadline": int(time.time()) + 60}
 
 
@@ -203,7 +208,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._reject(413, "request body too large")
         try:
             body = json.loads(self.rfile.read(int(digits)) or b"{}")
-            resp = create_job(body, self.server.tokenizer)
+            resp = create_job(body, self.server.tokenizer, self.server.job_queue)
         except (BadJob, ValueError, RecursionError) as e:  # RecursionError: very deep JSON
             return self._reject(400, str(e))
         self._send(200, resp)
@@ -229,17 +234,49 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def make_server(base, port=8000):
-    """Start the training worker and return the HTTP server (not yet serving)."""
-    threading.Thread(target=_worker, args=(base,), daemon=True).start()
+def make_server(bases, port=8000):
+    """Start one training worker per base and return the HTTP server (not yet serving).
+
+    bases is one trainer.Base or a list of them. A job adds LoRA layers to its worker's base,
+    so no two workers may have the same model.
+    """
+    bases = bases if isinstance(bases, list) else [bases]
+    if len({id(base.model) for base in bases}) != len(bases):
+        raise ValueError("every worker needs its own base model")
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    srv.tokenizer = base.tokenizer  # used to check the examples of a submitted job
+    srv.tokenizer = bases[0].tokenizer  # used to check the examples of a submitted job
+    srv.job_queue = queue.PriorityQueue()  # shared: a job goes to whichever worker is free
+    for base in bases:
+        threading.Thread(target=_worker, args=(srv.job_queue, base),
+                         name=f"worker-{base.device}", daemon=True).start()
     return srv
+
+
+def load_bases(model_path):
+    """Load one frozen base per training device, one after another, and log the memory."""
+    import torch
+    import trainer
+
+    devices = trainer.training_devices()
+    print(f"training devices: {', '.join(devices)} (one worker each)", flush=True)
+    if devices == ["cpu"]:
+        print("no CUDA device is visible: running one worker on the CPU", flush=True)
+    elif len(devices) == 1:
+        print("only one CUDA device is visible: running one worker", flush=True)
+    bases = [trainer.load_base(model_path, device=device) for device in devices]
+    for base in bases:
+        if base.device.type != "cuda":
+            continue
+        free, total = torch.cuda.mem_get_info(base.device)
+        print(f"{base.device} after base load: "
+              f"{torch.cuda.memory_allocated(base.device) / 2**20:.0f} MiB in tensors, "
+              f"{(total - free) / 2**20:.0f} of {total / 2**20:.0f} MiB used on the device",
+              flush=True)
+    return bases
 
 
 if __name__ == "__main__":
     import trainer
 
-    # The base model is loaded before the port opens, so "ready" means ready to train.
-    base = trainer.load_base(os.environ.get("SOUP_MODEL", trainer.MODEL_ID))
-    make_server(base).serve_forever()
+    # The base models are loaded before the port opens, so "ready" means ready to train.
+    make_server(load_bases(os.environ.get("SOUP_MODEL", trainer.MODEL_ID))).serve_forever()
