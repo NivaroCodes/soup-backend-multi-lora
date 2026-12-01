@@ -1,8 +1,12 @@
 """Job API of the Soup backend (brief section 1.2).
 
-Milestone 1: one worker thread trains the queued jobs one at a time (see trainer.py).
+Milestone 2a: one worker thread per CUDA device, each with its own copy of the frozen base
+model, trains one job at a time (see trainer.py). A free worker takes the queued fast-tier job
+that arrived first or, if no fast job waits, the batch job that arrived first.
 """
+import gc
 import io
+import itertools
 import json
 import os
 import queue
@@ -27,7 +31,8 @@ MAX_BODY_BYTES = 16 * 1024 * 1024  # not set by the brief: protects the server's
 LOCK = threading.Lock()
 JOBS = {}  # job_id -> dict(token, status, done_steps, total_steps, loss, done_at, adapter, tier)
 STATS = {"accepted": 0, "rejected": 0, "done": 0, "failed": 0}
-QUEUE = queue.Queue()  # (job_id, job) waiting for the worker
+TIER_PRIORITY = {"fast": 0, "batch": 1}  # lower is taken first
+ARRIVALS = itertools.count()  # arrival order of the submissions; unique, so there are no ties
 
 
 class BadJob(ValueError):
@@ -103,7 +108,14 @@ def _tar_adapter(adapter_dir):
     return buf.getvalue()
 
 
+def _mark_failed(job_id):
+    with LOCK:
+        JOBS[job_id]["status"] = "failed"
+        STATS["failed"] += 1
+
+
 def _run_job(job_id, job, base):
+    """Train one job and record the outcome. Returns False if the job failed."""
     from trainer import train_one_job  # imported here so the API does not need torch to load
 
     def on_step(done_steps, loss):
@@ -116,26 +128,69 @@ def _run_job(job_id, job, base):
         with tempfile.TemporaryDirectory() as out_dir:
             train_one_job(job, out_dir, base=base, on_step=on_step)
             adapter = _tar_adapter(out_dir)
-    except Exception:  # one bad job must not stop the worker
+    except BaseException:  # one bad job must not stop the worker, whatever it raises
         traceback.print_exc()
-        with LOCK:
-            JOBS[job_id]["status"] = "failed"
-            STATS["failed"] += 1
-        return
+        _mark_failed(job_id)
+        return False
     with LOCK:
         JOBS[job_id].update(status="done", done_at=time.time(), adapter=adapter)
         STATS["done"] += 1
+    return True
 
 
-def _worker(base):
+def _load_clean_base(model_path, device):
+    """Load a replacement for a base that the caller no longer references."""
+    import trainer
+
+    gc.collect()  # frees the old model if reference cycles still hold it
+    if device.type == "cuda":
+        import torch
+        torch.cuda.empty_cache()
+    # from_pretrained changes torch's default dtype and init functions for the whole process,
+    # so it must not overlap the other worker's LoRA initialisation (or its reload).
+    with trainer.LORA_INIT_LOCK:
+        return trainer.load_base(model_path, device=device)
+
+
+def _worker(srv, slot):
+    name = threading.current_thread().name
+    # pop(): Thread keeps its arguments while it runs, and they must not keep the model alive.
+    base = slot.pop()
     while True:
-        job_id, job = QUEUE.get()
-        _run_job(job_id, job, base)
+        *_, job_id, job = srv.job_queue.get()
+        if _run_job(job_id, job, base):
+            continue
+        # A failed job may have left LoRA layers or other damage in the base: replace it.
+        model_path, device = base.model_path, base.device
+        if model_path is None:  # built by hand (test stubs): there is nothing to load it from
+            continue
+        print(f"{name}: job {job_id} failed, reloading the base model", flush=True)
+        base = None  # discarded before the load, so that two copies never occupy the device
+        try:
+            base = _load_clean_base(model_path, device)
+        except BaseException:
+            traceback.print_exc()
+            break
+        print(f"{name}: clean base model loaded", flush=True)
+
+    with LOCK:
+        srv.healthy_workers -= 1
+        remaining = srv.healthy_workers
+    print(f"{name}: UNHEALTHY, the base model reload failed; this worker takes no more jobs "
+          f"({remaining} healthy worker(s) left)", flush=True)
+    if remaining:
+        return  # the other workers take the queued jobs from the shared queue
+    # The last worker stays only to fail the queued and all later jobs: none may wait forever.
+    print("no healthy worker is left: queued and new jobs are marked failed", flush=True)
+    while True:
+        *_, job_id, _ = srv.job_queue.get()
+        _mark_failed(job_id)
 
 
-def create_job(body, tokenizer):
+def create_job(body, tokenizer, jobs):
     from trainer import check_examples
 
+    arrival = next(ARRIVALS)  # taken before the checks, whose duration depends on the data
     job = validate(body)
     # Rejected here (400), not accepted and failed later: data that cannot be trained on.
     check_examples(job["examples"], tokenizer, job["train"]["max_len"])
@@ -146,7 +201,7 @@ def create_job(body, tokenizer):
                         "total_steps": job["total_steps"], "loss": None, "done_at": None,
                         "adapter": None, "tier": job["tier"]}
         STATS["accepted"] += 1
-    QUEUE.put((job_id, job))
+    jobs.put((TIER_PRIORITY[job["tier"]], arrival, job_id, job))
     return {"job_id": job_id, "token": token, "tier": job["tier"], "deadline": int(time.time()) + 60}
 
 
@@ -203,7 +258,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._reject(413, "request body too large")
         try:
             body = json.loads(self.rfile.read(int(digits)) or b"{}")
-            resp = create_job(body, self.server.tokenizer)
+            resp = create_job(body, self.server.tokenizer, self.server.job_queue)
         except (BadJob, ValueError, RecursionError) as e:  # RecursionError: very deep JSON
             return self._reject(400, str(e))
         self._send(200, resp)
@@ -229,17 +284,50 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def make_server(base, port=8000):
-    """Start the training worker and return the HTTP server (not yet serving)."""
-    threading.Thread(target=_worker, args=(base,), daemon=True).start()
+def make_server(bases, port=8000):
+    """Start one training worker per base and return the HTTP server (not yet serving).
+
+    bases is one trainer.Base or a list of them. A job adds LoRA layers to its worker's base,
+    so no two workers may have the same model.
+    """
+    bases = bases if isinstance(bases, list) else [bases]
+    if len({id(base.model) for base in bases}) != len(bases):
+        raise ValueError("every worker needs its own base model")
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    srv.tokenizer = base.tokenizer  # used to check the examples of a submitted job
+    srv.tokenizer = bases[0].tokenizer  # used to check the examples of a submitted job
+    srv.job_queue = queue.PriorityQueue()  # shared: a job goes to whichever worker is free
+    srv.healthy_workers = len(bases)
+    for base in bases:
+        threading.Thread(target=_worker, args=(srv, [base]),
+                         name=f"worker-{base.device}", daemon=True).start()
     return srv
+
+
+def load_bases(model_path):
+    """Load one frozen base per training device, one after another, and log the memory."""
+    import torch
+    import trainer
+
+    devices = trainer.training_devices()
+    print(f"training devices: {', '.join(devices)} (one worker each)", flush=True)
+    if devices == ["cpu"]:
+        print("no CUDA device is visible: running one worker on the CPU", flush=True)
+    elif len(devices) == 1:
+        print("only one CUDA device is visible: running one worker", flush=True)
+    bases = [trainer.load_base(model_path, device=device) for device in devices]
+    for base in bases:
+        if base.device.type != "cuda":
+            continue
+        free, total = torch.cuda.mem_get_info(base.device)
+        print(f"{base.device} after base load: "
+              f"{torch.cuda.memory_allocated(base.device) / 2**20:.0f} MiB in tensors, "
+              f"{(total - free) / 2**20:.0f} of {total / 2**20:.0f} MiB used on the device",
+              flush=True)
+    return bases
 
 
 if __name__ == "__main__":
     import trainer
 
-    # The base model is loaded before the port opens, so "ready" means ready to train.
-    base = trainer.load_base(os.environ.get("SOUP_MODEL", trainer.MODEL_ID))
-    make_server(base).serve_forever()
+    # The base models are loaded before the port opens, so "ready" means ready to train.
+    make_server(load_bases(os.environ.get("SOUP_MODEL", trainer.MODEL_ID))).serve_forever()

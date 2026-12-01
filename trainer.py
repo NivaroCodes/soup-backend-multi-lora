@@ -5,6 +5,7 @@ Labels come from soup-cli, so tokenisation and loss masking are the same as the 
 import random
 import threading
 from dataclasses import dataclass
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
@@ -25,14 +26,26 @@ INITIAL_LOSS_SCALE = 1024.0
 # Request threads and the training worker share one tokenizer. Hugging Face fast tokenizers
 # can raise "Already borrowed" under concurrent use, so, as a precaution, one caller at a time.
 TOKENIZER_LOCK = threading.Lock()
+# torch.manual_seed and the random LoRA initialisation use process-global generators. One
+# worker at a time, so that another job cannot reseed between a job's seed and its weights.
+# A base reload holds it too (see server._load_clean_base).
+LORA_INIT_LOCK = threading.Lock()
 
 
 @dataclass
 class Base:
-    """The frozen base model and its tokenizer. Loaded once and used by every job."""
+    """The frozen base model and its tokenizer. Used by every job of one worker until a job
+    fails; the worker then loads a new one from model_path."""
     model: torch.nn.Module
     tokenizer: object
     device: torch.device
+    model_path: Optional[str] = None  # set by load_base
+
+
+def training_devices():
+    """One entry per visible CUDA device. Without CUDA: the CPU (smoke test and unit tests)."""
+    count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    return [f"cuda:{i}" for i in range(count)] or ["cpu"]
 
 
 def load_base(model_path=MODEL_ID, device=None):
@@ -43,7 +56,7 @@ def load_base(model_path=MODEL_ID, device=None):
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
     model = AutoModelForCausalLM.from_pretrained(model_path, dtype=dtype, local_files_only=True)
     model.requires_grad_(False)
-    return Base(model.to(device), tokenizer, device)
+    return Base(model.to(device), tokenizer, device, model_path)
 
 
 def encode_examples(examples, tokenizer, max_len):
@@ -158,8 +171,8 @@ def train_one_job(job, out_dir, base=None, on_step=None):
 
     job is the dict returned by server.validate(). on_step(done_steps, loss) is called
     after every step; loss is that of the latest step that had one (None before the first).
-    Returns the last such loss. Not safe to call from two threads at once: it temporarily
-    adds LoRA layers to the shared base model.
+    Returns the last such loss. It temporarily adds LoRA layers to the base model, so
+    concurrent calls must each have their own base.
     """
     base = base or load_base()
     lora, train = job["lora"], job["train"]
@@ -168,10 +181,11 @@ def train_one_job(job, out_dir, base=None, on_step=None):
         raise ValueError("no example has an answer token left within max_len")
     pad_id = base.tokenizer.pad_token_id or 0  # padded positions are masked, any id works
 
-    torch.manual_seed(train["seed"])  # fixes the LoRA initialisation
     config = LoraConfig(r=lora["r"], lora_alpha=lora["alpha"], target_modules=list(lora["targets"]),
                         lora_dropout=0.0, bias="none", task_type="CAUSAL_LM")
-    model = get_peft_model(base.model, config)  # new LoRA weights, PEFT default init
+    with LORA_INIT_LOCK:
+        torch.manual_seed(train["seed"])  # fixes the LoRA initialisation
+        model = get_peft_model(base.model, config)  # new LoRA weights, PEFT default init
     try:
         params = [p for p in model.parameters() if p.requires_grad]  # LoRA only
         for p in params:

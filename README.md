@@ -6,13 +6,13 @@ Competition: https://www.kaggle.com/competitions/soup-backend-multi-lora
 
 ## Status
 
-Milestone 1: the job API works and trains real LoRA adapters, one job at a time on one GPU. Sharing the base model between jobs, the second GPU and tier scheduling are not implemented yet.
+Milestone 2a: the job API works and trains real LoRA adapters. One worker per visible GPU, each with its own copy of the frozen base, trains one job at a time. Queued fast-tier jobs are taken before batch jobs, each tier in arrival order; a running job is never interrupted. After a failed job the worker reloads its base; if the reload fails, the worker stops taking jobs, and once no worker is left, jobs are marked failed. The two-GPU path is not yet confirmed by a run on Kaggle. Sharing the base model between jobs on one GPU is not implemented yet.
 
 ## Layout
 
 - `run.sh`: entry point. Installs pinned dependencies, records the environment to `logs/env.txt`, downloads the base model, starts the server on `127.0.0.1:8000`.
 - `requirements.txt`: pinned libraries (reference versions from soup-cli 0.78.0). torch comes from the Kaggle image.
-- `server.py`: job API and the worker thread.
+- `server.py`: job API, the job queue and the worker threads.
 - `trainer.py`: trains one LoRA adapter; labels come from soup-cli.
 - `check_single.py`: trains one job and prints the mean answer-token loss.
 - `tests/`: CPU tests with a tiny random model (standard library `unittest`).
