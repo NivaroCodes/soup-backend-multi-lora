@@ -26,9 +26,10 @@ IGNORE_INDEX = -100
 # A step of batch_size examples is processed in chunks of this size (gradient accumulation).
 # It limits memory only: the gradient does not depend on it.
 MICRO_BATCH_SIZE = 4
-# Most rows that one forward pass of a job group may hold (the same as one job's micro-batch).
-# It limits memory only: the gradient does not depend on it.
-MAX_GROUP_ROWS = MICRO_BATCH_SIZE
+# Most padded tokens that one forward pass of a job group may hold: rows in the pass times the
+# length of its longest row. 8 rows of 1024 tokens (8192) caused CUDA OOM on the T4; 4 rows of
+# 1024 tokens (4096) fit. It limits memory only: the gradient does not depend on it.
+MAX_GROUP_TOKENS = 4096
 # Most positions that go through the lm_head at once. It limits memory only. With the 151,936
 # entries of Qwen3's vocabulary, one position takes about 0.3 MB of fp16 logits plus 0.6 MB for
 # each fp32 copy (logits, log-probabilities, gradient). At 256 positions each fp32 tensor is
@@ -324,11 +325,29 @@ def _save_member(base, member):
         model.unload()
 
 
-def group_backward_step(stack, work, pad_id, device, max_rows=MAX_GROUP_ROWS):
+def _chunk_entries(entries, max_tokens):
+    """Cut entries (whose last item is a row) into consecutive chunks, in order, so that
+    len(chunk) * (length of its longest row) <= max_tokens. A row longer than max_tokens
+    makes a chunk of its own."""
+    chunks, current, longest = [], [], 0
+    for entry in entries:
+        length = len(entry[-1]["input_ids"])
+        if current and (len(current) + 1) * max(longest, length) > max_tokens:
+            chunks.append(current)
+            current, longest = [], 0
+        current.append(entry)
+        longest = max(longest, length)
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def group_backward_step(stack, work, pad_id, device, max_tokens=MAX_GROUP_TOKENS):
     """backward_step for several jobs at once. work is a list of (member, step batch).
 
     The rows of all jobs (those with an answer token) are put in one list, job after job, and
-    cut into chunks of at most max_rows rows. Each chunk is one forward pass and one backward;
+    cut into chunks whose padded size (rows times longest row) is at most max_tokens. Each
+    chunk is one forward pass and one backward;
     the gradients of a job's parameters add up over the chunks. Each job's loss is divided by
     that job's own answer-token count and multiplied by that job's own loss scale. If a job's
     gradients overflow, only that job is recomputed with a smaller scale.
@@ -353,8 +372,7 @@ def group_backward_step(stack, work, pad_id, device, max_rows=MAX_GROUP_ROWS):
         # A row without an answer token has no loss and no gradient: it is left out.
         entries = [(member, n_tokens, row) for member, batch, n_tokens in pending
                    for row in batch if count_answer_tokens([row])]
-        for start in range(0, len(entries), max_rows):
-            chunk = entries[start:start + max_rows]
+        for chunk in _chunk_entries(entries, max_tokens):
             parts = []  # (member, n_tokens, rows of that job in this chunk), in row order
             for member, n_tokens, row in chunk:
                 if parts and parts[-1][0] is member:
