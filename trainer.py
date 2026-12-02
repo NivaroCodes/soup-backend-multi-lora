@@ -26,6 +26,9 @@ IGNORE_INDEX = -100
 # A step of batch_size examples is processed in chunks of this size (gradient accumulation).
 # It limits memory only: the gradient does not depend on it.
 MICRO_BATCH_SIZE = 4
+# Most rows that one forward pass of a job group may hold (the same as one job's micro-batch).
+# It limits memory only: the gradient does not depend on it.
+MAX_GROUP_ROWS = MICRO_BATCH_SIZE
 # Most positions that go through the lm_head at once. It limits memory only. With the 151,936
 # entries of Qwen3's vocabulary, one position takes about 0.3 MB of fp16 logits plus 0.6 MB for
 # each fp32 copy (logits, log-probabilities, gradient). At 256 positions each fp32 tensor is
@@ -321,13 +324,14 @@ def _save_member(base, member):
         model.unload()
 
 
-def group_backward_step(stack, work, pad_id, device, micro_batch_size=MICRO_BATCH_SIZE):
+def group_backward_step(stack, work, pad_id, device, max_rows=MAX_GROUP_ROWS):
     """backward_step for several jobs at once. work is a list of (member, step batch).
 
-    Pass number i runs the body once over micro-batch i of every job, so a step takes as many
-    forward passes as its largest job needs. Each job's loss is divided by that job's own
-    answer-token count and multiplied by that job's own loss scale. If a job's gradients
-    overflow, only that job is recomputed with a smaller scale.
+    The rows of all jobs (those with an answer token) are put in one list, job after job, and
+    cut into chunks of at most max_rows rows. Each chunk is one forward pass and one backward;
+    the gradients of a job's parameters add up over the chunks. Each job's loss is divided by
+    that job's own answer-token count and multiplied by that job's own loss scale. If a job's
+    gradients overflow, only that job is recomputed with a smaller scale.
 
     Returns ({index: step loss or None}, [members without finite gradients at any scale]).
     """
@@ -346,17 +350,22 @@ def group_backward_step(stack, work, pad_id, device, micro_batch_size=MICRO_BATC
             for p in member.params:
                 p.grad = None
         totals = {member.index: 0.0 for member, _, _ in pending}
-        for start in range(0, max(len(batch) for _, batch, _ in pending), micro_batch_size):
-            parts = [(member, batch[start:start + micro_batch_size], n_tokens)
-                     for member, batch, n_tokens in pending]
-            parts = [part for part in parts if count_answer_tokens(part[1])]
-            if not parts:
-                continue
-            rows = [row for _, micro, _ in parts for row in micro]
+        # A row without an answer token has no loss and no gradient: it is left out.
+        entries = [(member, n_tokens, row) for member, batch, n_tokens in pending
+                   for row in batch if count_answer_tokens([row])]
+        for start in range(0, len(entries), max_rows):
+            chunk = entries[start:start + max_rows]
+            parts = []  # (member, n_tokens, rows of that job in this chunk), in row order
+            for member, n_tokens, row in chunk:
+                if parts and parts[-1][0] is member:
+                    parts[-1][2].append(row)
+                else:
+                    parts.append((member, n_tokens, [row]))
+            rows = [row for _, _, job_rows in parts for row in job_rows]
             input_ids = _pad([ex["input_ids"] for ex in rows], pad_id, device)
             attention_mask = _pad([ex["attention_mask"] for ex in rows], 0, device)
             labels = _pad([ex["labels"] for ex in rows], IGNORE_INDEX, device)
-            sizes = [len(micro) for _, micro, _ in parts]
+            sizes = [len(job_rows) for _, _, job_rows in parts]
             row_slot = torch.tensor([slot for slot, size in enumerate(sizes)
                                      for _ in range(size)], device=device)
             with stack.rows([member.adapter for member, _, _ in parts], row_slot):
@@ -365,7 +374,7 @@ def group_backward_step(stack, work, pad_id, device, micro_batch_size=MICRO_BATC
             sums = [_head_loss_sum(causal_lm, job_hidden, job_labels)
                     for job_hidden, job_labels in zip(hidden.split(sizes), labels.split(sizes))]
             torch.stack([loss_sum * (member.loss_scale / n_tokens)
-                         for loss_sum, (member, _, n_tokens) in zip(sums, parts)]).sum().backward()
+                         for loss_sum, (member, n_tokens, _) in zip(sums, parts)]).sum().backward()
             for loss_sum, (member, _, _) in zip(sums, parts):
                 totals[member.index] += loss_sum.item()
         retry = []
