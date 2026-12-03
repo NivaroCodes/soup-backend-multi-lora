@@ -5,8 +5,10 @@ jobs in shared forward passes (see batched_lora.py), with the same math for each
 
 Labels come from soup-cli, so tokenisation and loss masking are the same as the reference.
 """
+import os
 import random
 import threading
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -30,6 +32,12 @@ MICRO_BATCH_SIZE = 4
 # Most rows that one forward pass of a job group may hold (the same as one job's micro-batch).
 # It limits memory only: the gradient does not depend on it.
 MAX_GROUP_ROWS = MICRO_BATCH_SIZE
+# Hypothesis B (off by default, SOUP_SORT_ROWS=1): the rows of a group are sorted by length before
+# they are cut into passes, so that a pass holds rows of similar length and less padding. Each row
+# keeps its job, so the loss and the gradients of every job are the same up to rounding.
+SORT_ROWS = os.environ.get("SOUP_SORT_ROWS") == "1"
+# Per-thread timing state (the end of the latest pass), used only with the trace on.
+_TIMING = threading.local()
 # Most positions that go through the lm_head at once. It limits memory only. With the 151,936
 # entries of Qwen3's vocabulary, one position takes about 0.3 MB of fp16 logits plus 0.6 MB for
 # each fp32 copy (logits, log-probabilities, gradient). At 256 positions each fp32 tensor is
@@ -241,9 +249,12 @@ def train_one_job(job, out_dir, base=None, on_step=None):
     pad_id = base.tokenizer.pad_token_id or 0  # padded positions are masked, any id works
 
     config = _lora_config(job)
-    with LORA_INIT_LOCK:
+
+    def build():
         torch.manual_seed(train["seed"])  # fixes the LoRA initialisation
-        model = get_peft_model(base.model, config)  # new LoRA weights, PEFT default init
+        return get_peft_model(base.model, config)  # new LoRA weights, PEFT default init
+
+    model = _locked_lora_init(build)
     try:
         params = [p for p in model.parameters() if p.requires_grad]  # LoRA only
         for p in params:
@@ -291,13 +302,29 @@ def _peft_lora_layers(model):
             if hasattr(module, "lora_A")]
 
 
+def _locked_lora_init(build):
+    """build() under LORA_INIT_LOCK. With the trace on, logs lora_init_wait (the time spent
+    waiting for the lock) and lora_init (the time build() takes). Without the trace: no timers."""
+    if not jobtrace.enabled():
+        with LORA_INIT_LOCK:
+            return build()
+    started = time.perf_counter()
+    with LORA_INIT_LOCK:
+        acquired = time.perf_counter()
+        result = build()
+        done = time.perf_counter()
+    jobtrace.event("lora_init_wait", seconds=round(acquired - started, 6))
+    jobtrace.event("lora_init", seconds=round(done - acquired, 6))
+    return result
+
+
 def _initial_adapter(base, config, seed):
     """{module name: (A, B, scaling)} with the starting weights of train_one_job, in fp32.
 
     PEFT creates them after the same seed. They are copied out of the model before its LoRA
     layers are removed again.
     """
-    with LORA_INIT_LOCK:
+    def build():
         torch.manual_seed(seed)
         model = get_peft_model(base.model, config)
         try:
@@ -309,6 +336,8 @@ def _initial_adapter(base, config, seed):
             return adapter
         finally:
             model.unload()
+
+    return _locked_lora_init(build)
 
 
 def _save_member(base, member):
@@ -325,7 +354,7 @@ def _save_member(base, member):
         model.unload()
 
 
-def group_backward_step(stack, work, pad_id, device, max_rows=MAX_GROUP_ROWS):
+def group_backward_step(stack, work, pad_id, device, max_rows=MAX_GROUP_ROWS, sort_rows=None):
     """backward_step for several jobs at once. work is a list of (member, step batch).
 
     The rows of all jobs (those with an answer token) are put in one list, job after job, and
@@ -354,6 +383,8 @@ def group_backward_step(stack, work, pad_id, device, max_rows=MAX_GROUP_ROWS):
         # A row without an answer token has no loss and no gradient: it is left out.
         entries = [(member, n_tokens, row) for member, batch, n_tokens in pending
                    for row in batch if count_answer_tokens([row])]
+        if (SORT_ROWS if sort_rows is None else sort_rows):
+            entries.sort(key=lambda entry: len(entry[2]["input_ids"]))  # stable: ties keep order
         for start in range(0, len(entries), max_rows):
             chunk = entries[start:start + max_rows]
             parts = []  # (member, n_tokens, rows of that job in this chunk), in row order
@@ -369,6 +400,11 @@ def group_backward_step(stack, work, pad_id, device, max_rows=MAX_GROUP_ROWS):
             sizes = [len(job_rows) for _, _, job_rows in parts]
             row_slot = torch.tensor([slot for slot, size in enumerate(sizes)
                                      for _ in range(size)], device=device)
+            if jobtrace.enabled():
+                last_end = getattr(_TIMING, "pass_end", None)
+                if last_end is not None:
+                    jobtrace.event("between_passes_cpu",
+                                   seconds=round(time.perf_counter() - last_end, 6))
             stats = jobtrace.pass_stats([len(ex["input_ids"]) for ex in rows])
             stats.update(members=[member.index for member, _, _ in parts], rows_per_job=sizes,
                          memory_before=jobtrace.device_memory(device))
@@ -389,6 +425,8 @@ def group_backward_step(stack, work, pad_id, device, max_rows=MAX_GROUP_ROWS):
                 raise
             for loss_sum, (member, _, _) in zip(sums, parts):
                 totals[member.index] += loss_sum.item()
+            if jobtrace.enabled():
+                _TIMING.pass_end = time.perf_counter()
         retry = []
         for member, batch, n_tokens in pending:
             for p in member.params:
@@ -417,6 +455,7 @@ def train_job_group(jobs, out_dirs, base, on_step=None, on_done=None, on_failed=
     Returns the last loss of each job, in order (None for a dropped job). It temporarily
     replaces layers of the base model, so concurrent calls must each have their own base.
     """
+    _TIMING.pass_end = None  # the first pass of a call has no previous pass to measure from
     members = [_Member(i, job, out_dir, base)
                for i, (job, out_dir) in enumerate(zip(jobs, out_dirs, strict=True))]
     pad_id = base.tokenizer.pad_token_id or 0
@@ -435,9 +474,13 @@ def train_job_group(jobs, out_dirs, base, on_step=None, on_done=None, on_failed=
                 if on_failed:
                     on_failed(member.index, FloatingPointError(
                         "non-finite gradients even without loss scaling"))
+            timing, loop_seconds, jobs_in_step = jobtrace.enabled(), 0.0, len(active)
             for member in list(active):
+                started = time.perf_counter() if timing else 0.0
                 torch.nn.utils.clip_grad_norm_(member.params, 1.0)  # this job's norm only
                 member.optimizer.step()  # every step is taken, also one with a zero gradient
+                if timing:
+                    loop_seconds += time.perf_counter() - started
                 if losses[member.index] is not None:
                     member.loss = losses[member.index]
                 if on_step:
@@ -449,6 +492,9 @@ def train_job_group(jobs, out_dirs, base, on_step=None, on_done=None, on_failed=
                     active.remove(member)
                     if on_done:
                         on_done(member.index, member.loss)
+            if timing:
+                jobtrace.event("adapter_step_loop", seconds=round(loop_seconds, 6),
+                               jobs=jobs_in_step)
         return results
     finally:
         stack.remove()

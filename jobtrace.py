@@ -29,6 +29,11 @@ def enable_from_env():
     enable(os.environ.get("SOUP_TRACE_LOG", "soup_trace.jsonl"))
 
 
+def enabled():
+    """True while events are written. Timers test this first, so they cost nothing when it is off."""
+    return _PATH is not None and not _BROKEN
+
+
 def event(name, **fields):
     """Append {"t": unix time, "event": name, ...fields} as one line."""
     global _FILE, _BROKEN
