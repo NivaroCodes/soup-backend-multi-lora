@@ -543,5 +543,32 @@ class BatchedServer(Base):
         self.assertEqual(self.states, ["done", "failed", "done"])
 
 
+class TracedPasses(Base):
+    """With the trace on, every pass of a group is logged with its shape and memory."""
+
+    def test_each_pass_is_logged_with_its_shape(self):
+        import jobtrace
+        import tempfile as tf
+        import os as _os
+        import json as _json
+
+        with tf.TemporaryDirectory() as tmp:
+            path = _os.path.join(tmp, "trace.jsonl")
+            jobtrace.enable(path)
+            try:
+                self.group([make_job(s, batch_size=2, words=2) for s in range(4)])
+            finally:
+                jobtrace.enable(None)
+            with open(path, encoding="utf-8") as f:
+                passes = [r for r in map(_json.loads, f) if r["event"] == "pass"]
+        self.assertTrue(passes)
+        for p in passes:
+            self.assertEqual(p["rows"], sum(p["rows_per_job"]))
+            self.assertEqual(len(p["members"]), len(p["rows_per_job"]))
+            self.assertEqual(p["padded_tokens"], p["rows"] * p["longest"])
+            self.assertLessEqual(p["real_tokens"], p["padded_tokens"])
+            self.assertIsNone(p["memory_before"])  # CPU: no device memory
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -23,6 +23,8 @@ import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import jobtrace
+
 ALLOWED_TARGETS = {
     ("q_proj", "v_proj"),
     ("q_proj", "k_proj", "v_proj", "o_proj"),
@@ -118,6 +120,7 @@ def _mark_failed(job_id):
     with LOCK:
         JOBS[job_id]["status"] = "failed"
         STATS["failed"] += 1
+    jobtrace.event("failed", job_id=job_id)
 
 
 def _run_job(job_id, job, base):
@@ -125,22 +128,31 @@ def _run_job(job_id, job, base):
     from trainer import train_one_job  # imported here so the API does not need torch to load
 
     def on_step(done_steps, loss):
+        if done_steps == 1:
+            jobtrace.event("first_step", job_id=job_id)
         with LOCK:
             JOBS[job_id].update(done_steps=done_steps, loss=loss)
 
     with LOCK:
         JOBS[job_id]["status"] = "running"
+    jobtrace.event("job_start", job_id=job_id, mode="single",
+                   memory_before=jobtrace.device_memory(base.device))
     try:
         with tempfile.TemporaryDirectory() as out_dir:
             train_one_job(job, out_dir, base=base, on_step=on_step)
             adapter = _tar_adapter(out_dir)
-    except BaseException:  # one bad job must not stop the worker, whatever it raises
+    except BaseException as e:  # one bad job must not stop the worker, whatever it raises
         traceback.print_exc()
+        if "out of memory" in str(e):
+            jobtrace.event("oom", job_id=job_id, mode="single", error=str(e)[:200],
+                           memory_before=None)
         _mark_failed(job_id)
         return False
+    jobtrace.event("adapter_saved", job_id=job_id, bytes=len(adapter))
     with LOCK:
         JOBS[job_id].update(status="done", done_at=time.time(), adapter=adapter)
         STATS["done"] += 1
+    jobtrace.event("done", job_id=job_id)
     return True
 
 
@@ -176,14 +188,18 @@ def _run_group(group, base, job_queue):
     finished, failed = set(), set()
 
     def on_step(i, done_steps, loss):
+        if done_steps == 1:
+            jobtrace.event("first_step", job_id=ids[i])
         with LOCK:
             JOBS[ids[i]].update(done_steps=done_steps, loss=loss)
 
     def on_done(i, loss):
         adapter = _tar_adapter(out_dirs[i])
+        jobtrace.event("adapter_saved", job_id=ids[i], bytes=len(adapter))
         with LOCK:
             JOBS[ids[i]].update(status="done", done_at=time.time(), adapter=adapter)
             STATS["done"] += 1
+        jobtrace.event("done", job_id=ids[i])
         finished.add(i)
 
     def on_failed(i, error):
@@ -194,18 +210,24 @@ def _run_group(group, base, job_queue):
     with LOCK:
         for job_id in ids:
             JOBS[job_id]["status"] = "running"
+    # The index of a job in a pass is its position in ids.
+    jobtrace.event("group_start", job_ids=ids, size=len(ids),
+                   memory_before=jobtrace.device_memory(base.device))
     try:
         with tempfile.TemporaryDirectory() as tmp:
             out_dirs = [os.path.join(tmp, str(i)) for i in range(len(group))]
             train_job_group([entry[-1] for entry in group], out_dirs, base,
                             on_step=on_step, on_done=on_done, on_failed=on_failed)
-    except BaseException:  # as in _run_job: the worker must survive
+    except BaseException as e:  # as in _run_job: the worker must survive
         traceback.print_exc()
+        if "out of memory" in str(e):
+            jobtrace.event("oom", job_ids=ids, mode="group", error=str(e)[:200])
         for i, (priority, arrival, job_id, job) in enumerate(group):
             if i in finished or i in failed:
                 continue
             with LOCK:
                 JOBS[job_id].update(status="queued", done_steps=0, loss=None)
+            jobtrace.event("requeued", job_id=job_id)
             job_queue.put((priority, arrival, job_id, dict(job, solo=True)))
         return False
     return not failed
@@ -271,6 +293,7 @@ def create_job(body, tokenizer, jobs):
     from trainer import check_examples
 
     arrival = next(ARRIVALS)  # taken before the checks, whose duration depends on the data
+    jobtrace.event("received", arrival=arrival)
     job = validate(body)
     # Rejected here (400), not accepted and failed later: data that cannot be trained on.
     check_examples(job["examples"], tokenizer, job["train"]["max_len"])
@@ -282,6 +305,8 @@ def create_job(body, tokenizer, jobs):
                         "adapter": None, "tier": job["tier"]}
         STATS["accepted"] += 1
     jobs.put((TIER_PRIORITY[job["tier"]], arrival, job_id, job))
+    jobtrace.event("queued", job_id=job_id, arrival=arrival, tier=job["tier"],
+                   total_steps=job["total_steps"])
     return {"job_id": job_id, "token": token, "tier": job["tier"], "deadline": int(time.time()) + 60}
 
 
@@ -358,6 +383,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "total_steps": j["total_steps"], "loss": j["loss"], "done_at": j["done_at"]})
         if j["status"] != "done":
             return self._send(409, {"error": "adapter not ready"})
+        jobtrace.event("downloaded", job_id=m.group(1), bytes=len(j["adapter"]))
         return self._send(200, j["adapter"], ctype="application/x-tar")
 
     def log_message(self, *args):
@@ -415,5 +441,8 @@ if __name__ == "__main__":
     batched = os.environ.get("SOUP_BATCHED") == "1"
     if batched:
         print(f"batched training is ON: up to {MAX_GROUP_SIZE} jobs per worker", flush=True)
+    jobtrace.enable_from_env()
+    jobtrace.start_gpu_sampler()
+    jobtrace.event("server_start", batched=batched)
     make_server(load_bases(os.environ.get("SOUP_MODEL", trainer.MODEL_ID)),
                 batched=batched).serve_forever()
