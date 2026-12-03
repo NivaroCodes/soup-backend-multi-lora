@@ -35,8 +35,17 @@ class Trace(unittest.TestCase):
         jobtrace.event("queued", job_id="abc")
         self.assertFalse(os.path.exists(self.path))
 
+    def test_a_missing_folder_is_created_and_written_to(self):
+        self.path = os.path.join(self.tmp.name, "new", "nested", "trace.jsonl")
+        jobtrace.enable(self.path)
+        jobtrace.event("queued", job_id="abc")
+        self.assertEqual(self.read()[0]["job_id"], "abc")
+
     def test_an_unwritable_path_is_ignored_and_does_not_raise(self):
-        jobtrace.enable(os.path.join(self.tmp.name, "missing-dir", "trace.jsonl"))
+        blocker = os.path.join(self.tmp.name, "a-file")
+        with open(blocker, "w", encoding="utf-8") as f:
+            f.write("x")
+        jobtrace.enable(os.path.join(blocker, "trace.jsonl"))  # its parent is a file
         jobtrace.event("queued", job_id="abc")  # must not raise
         jobtrace.event("done", job_id="abc")  # disabled after the first failure: no retry
 

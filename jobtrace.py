@@ -38,6 +38,8 @@ def event(name, **fields):
         line = json.dumps({"t": round(time.time(), 3), "event": name, **fields}, default=str)
         with _LOCK:
             if _FILE is None:
+                folder = os.path.dirname(os.path.abspath(_PATH))
+                os.makedirs(folder, exist_ok=True)  # the first event creates the folder
                 _FILE = open(_PATH, "a", encoding="utf-8", buffering=1)
             _FILE.write(line + "\n")
     except Exception as e:  # the trace must never stop training or the API
