@@ -26,7 +26,13 @@ def enable(path):
 
 
 def enable_from_env():
-    enable(os.environ.get("SOUP_TRACE_LOG", "soup_trace.jsonl"))
+    """Trace only when SOUP_TRACE_LOG names the file; without it nothing is traced."""
+    enable(os.environ.get("SOUP_TRACE_LOG") or None)
+
+
+def enabled():
+    """True while events are written. Timers test this first, so they cost nothing when it is off."""
+    return _PATH is not None and not _BROKEN
 
 
 def event(name, **fields):

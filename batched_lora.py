@@ -65,17 +65,42 @@ class AdapterStack:
         self.module_names = sorted(module_names)
         self._originals = {}
         self._pass = None
+        self._installed = False
 
     def install(self):
+        """Wrap every module of the stack that is not wrapped yet (a wrapped one is left alone)."""
+        self._installed = True
         for name in self.module_names:
+            if name in self._originals:
+                continue
             parent_name, _, child = name.rpartition(".")
             parent = self.model.get_submodule(parent_name)
             original = getattr(parent, child)
             setattr(parent, child, BatchedLoraLinear(original, name, self))
             self._originals[name] = (parent, child, original)
 
+    def add(self, module_names):
+        """Add modules to the stack. While the stack is installed, only the new ones are wrapped
+        and the modules that are already wrapped are not touched. If wrapping fails, the modules
+        this call wrapped are put back and the stack is as it was before the call."""
+        old = self.module_names
+        new = sorted(set(module_names) - set(old))
+        self.module_names = sorted(set(old) | set(new))
+        if not self._installed:
+            return
+        try:
+            self.install()
+        except BaseException:
+            for name in new:
+                if name in self._originals:
+                    parent, child, original = self._originals.pop(name)
+                    setattr(parent, child, original)
+            self.module_names = old
+            raise
+
     def remove(self):
         """Put the original layers back. Safe to call after a partial install."""
+        self._installed = False
         while self._originals:
             _, (parent, child, original) = self._originals.popitem()
             setattr(parent, child, original)
