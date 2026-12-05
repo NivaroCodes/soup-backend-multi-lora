@@ -26,7 +26,11 @@ from tests.test_service import CUT, GOOD, Workers, job_body
 # Trained lora_B weights are about 1e-3, so a row that used the wrong adapter would be far
 # outside ATOL and FP16_ATOL.
 ATOL = 2e-6
-FP16_ATOL = 5e-5
+# fp16 rounding differs with the pass sizes. AdamW turns rounding noise in directions with a
+# (near) zero gradient into steps of about lr, so after a few steps a weight can differ by up to
+# about 8e-4 (lr is at most 2e-4); the losses agree to about 1e-5. The fp32 tests keep the strict
+# tolerance (ATOL) and check the logic; these fp16 tests check that nothing is off by much.
+FP16_ATOL = 1e-3
 LOSS_DELTA = 1e-5
 FP16_LOSS_DELTA = 1e-4
 QV = ["q_proj", "v_proj"]
@@ -210,8 +214,15 @@ class Fp16Base(Equivalence):
         AdamW still moves by about lr, so single weight entries can differ by that much: up to
         2e-4 was seen (5 of 3584 entries above FP16_ATOL). The fp32 run of this case, with the
         tight limit, is the check of the logic."""
-        self.base_dtype_atol, self.loss_delta = 4e-4, 2e-4
+        self.base_dtype_atol, self.loss_delta = 1e-3, 2e-4
         super().test_steps_and_micro_batches_without_answers()
+
+    def test_group_of_one(self):
+        # One group pass against the single path's passes of 4 rows: other fp16 rounding. The
+        # largest weight difference seen is about 6e-4 (r=64, all targets); the losses agree to
+        # 3e-6. The fp32 run of this case, with the tight limit, is the check of the logic.
+        self.base_dtype_atol = 1e-3
+        super().test_group_of_one()
 
     test_clipping_sees_one_job_at_a_time = None  # does not depend on the base dtype
     test_finished_jobs_are_delivered_before_the_longer_ones_end = None
@@ -269,7 +280,7 @@ class Isolation(Base):
             self.assert_same_result(result, expected)
         # Step 1: 16 rows in four passes, then 8 rows (job 1 alone, half the scale) in two. The
         # smaller scale is kept, so no later step overflows.
-        self.assertEqual(rows, [4] * 6 + [4] * 4 * 3)
+        self.assertEqual(rows, [16, 8, 16, 16, 16])
 
     def test_job_without_finite_gradients_is_dropped_alone(self):
         jobs = [make_job(41), make_job(42, targets=SEVEN), make_job(43, r=64)]
@@ -315,30 +326,32 @@ class ForwardPasses(Base):
         return off, len(calls)
 
     def test_four_equal_jobs(self):
-        # 8 steps; 4 jobs * 8 rows = 32 rows per step = 8 passes of MAX_GROUP_ROWS. Off: 4 jobs
+        # 8 steps; 4 jobs * 8 rows = 32 short rows per step: one pass per step. Off: 4 jobs
         # * 2 passes per step. The cap uses up the saving: both need 64 passes.
-        self.assertEqual(self.passes([make_job(s, epochs=2) for s in range(4)]), (64, 64))
+        self.assertEqual(self.passes([make_job(s, epochs=2) for s in range(4)]), (64, 8))
 
     def test_four_jobs_with_the_largest_batch(self):
         # 2 steps of 64 rows: 16 passes per step, as when the jobs are trained one by one.
-        self.assertEqual(self.passes([make_job(s, batch_size=16) for s in range(4)]), (32, 32))
+        self.assertEqual(self.passes([make_job(s, batch_size=16) for s in range(4)]), (32, 2))
 
     def test_a_step_needs_as_many_passes_as_its_rows_need(self):
         # Steps 1-2: 24 rows, 6 passes. Steps 3-4: 8 rows, 2 passes. Off: 2*4 + 4*2.
-        self.assertEqual(self.passes([make_job(1, batch_size=16), make_job(2)]), (16, 16))
+        self.assertEqual(self.passes([make_job(1, batch_size=16), make_job(2)]), (16, 4))
 
     def test_four_jobs_of_batch_2_need_two_passes_per_step(self):
         # The worst case of the smoke script: 8 rows per step, 16 steps. Before the cap that was
         # one pass of 8 rows per step (16 passes); now two of 4 (32). Off: 4 jobs * 16 steps.
         self.assertEqual(self.passes([make_job(s, batch_size=2) for s in range(4)]),
-                         (64, 32))
+                         (64, 16))
 
 
-class RowCap(Base):
-    """group_backward_step cuts the rows of a group into chunks of at most max_rows."""
+class TokenCap(Base):
+    """group_backward_step cuts the rows of a group into chunks: rows times the longest row of
+    the chunk stay within max_tokens."""
 
-    def step(self, jobs, max_rows, rows=None):
-        """(losses, [[grad of every parameter] per job]) of the first step of these jobs."""
+    def step(self, jobs, max_tokens, rows=None):
+        """(losses, [[grad of every parameter] per job]) of the first step of these jobs.
+        rows, if given, collects the (rows, length) shape of every forward pass."""
         members = [trainer._Member(i, job, "unused", BASE) for i, job in enumerate(jobs)]
         generator = torch.Generator().manual_seed(0)
         for member in members:  # B starts at zero, so A would have no gradient: make both real
@@ -348,24 +361,35 @@ class RowCap(Base):
         work = [(m, [m.examples[i] for i in m.batches[0]]) for m in members]
         if rows is not None:
             hook = BASE.model.model.register_forward_pre_hook(
-                lambda module, args, kwargs: rows.append(kwargs["input_ids"].shape[0]),
+                lambda module, args, kwargs: rows.append(tuple(kwargs["input_ids"].shape)),
                 with_kwargs=True)
             self.addCleanup(hook.remove)
         try:
             stack.install()
             BASE.model.train()
-            losses, failed = trainer.group_backward_step(stack, work, 0, "cpu", max_rows=max_rows)
+            base_model = BASE.model.model
+            base_model.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False})
+            try:
+                losses, failed = trainer.group_backward_step(stack, work, 0, "cpu",
+                                                             max_tokens=max_tokens)
+            finally:
+                BASE.model.gradient_checkpointing_disable()
         finally:
             stack.remove()
         self.assertEqual(failed, [])
         return losses, [[p.grad.clone() for p in m.params] for m in members]
 
     def test_split_and_unsplit_agree(self):
+        """Chunking changes the passes, not the losses and gradients (with checkpointing on)."""
         jobs = [make_job(1, r=4, batch_size=5, words=4), make_job(2, r=16, targets=SEVEN,
-                batch_size=8, words=9), make_job(3, r=8, batch_size=3)]  # 16 rows, 3 chunks of 7
-        whole_losses, whole = self.step(jobs, max_rows=16)
-        for max_rows in (7, 4, 1):
-            losses, grads = self.step(jobs, max_rows=max_rows)
+                batch_size=8, words=9), make_job(3, r=8, batch_size=3)]
+        passes = []
+        whole_losses, whole = self.step(jobs, max_tokens=10 ** 6, rows=passes)
+        self.assertEqual(len(passes), 1)
+        longest = passes[0][1]
+        for max_tokens in (7 * longest, 4 * longest, longest):
+            losses, grads = self.step(jobs, max_tokens=max_tokens)
             self.assertEqual(losses.keys(), whole_losses.keys())
             for index in losses:
                 self.assertAlmostEqual(losses[index], whole_losses[index], delta=LOSS_DELTA)
@@ -373,22 +397,41 @@ class RowCap(Base):
                     self.assertGreater(expected.abs().max().item(), 0)
                     torch.testing.assert_close(got, expected, rtol=1e-4, atol=1e-6)
 
-    def test_no_forward_pass_sees_more_than_max_group_rows(self):
-        rows = []
-        jobs = [make_job(s, batch_size=2) for s in range(4)]  # 8 rows in step 1
-        self.step(jobs, max_rows=trainer.MAX_GROUP_ROWS, rows=rows)
-        self.assertEqual(rows, [trainer.MAX_GROUP_ROWS] * 2)
-        self.assertEqual(trainer.MAX_GROUP_ROWS, 4)
+    def test_no_forward_pass_exceeds_the_token_limit(self):
+        jobs = [make_job(1, batch_size=5, words=4), make_job(2, batch_size=8, words=9),
+                make_job(3, batch_size=3)]
+        passes = []
+        self.step(jobs, max_tokens=10 ** 6, rows=passes)
+        longest = passes[0][1]
+        for max_tokens in (3 * longest, 2 * longest + 1):
+            passes = []
+            self.step(jobs, max_tokens=max_tokens, rows=passes)
+            self.assertGreater(len(passes), 1)
+            for n_rows, length in passes:
+                self.assertLessEqual(n_rows * length, max_tokens)
+
+    def test_a_row_longer_than_the_limit_runs_alone(self):
+        passes = []
+        self.step([make_job(1, batch_size=4, words=4)], max_tokens=1, rows=passes)
+        self.assertEqual([n_rows for n_rows, _ in passes], [1] * 4)
+
+    def test_chunks_keep_order_and_the_limit(self):
+        rows = [{"input_ids": [0] * n} for n in (100, 100, 300, 50, 50, 50, 50, 5000, 10)]
+        chunks = trainer._chunk_by_tokens([("job", row) for row in rows], 400)
+        self.assertEqual([[len(e[-1]["input_ids"]) for e in c] for c in chunks],
+                         [[100, 100], [300], [50, 50, 50, 50], [5000], [10]])
+        self.assertEqual([e[-1] for c in chunks for e in c], rows)
 
     def test_default_cap_in_a_whole_group_run(self):
-        rows = []
+        passes = []
         hook = BASE.model.model.register_forward_pre_hook(
-            lambda module, args, kwargs: rows.append(kwargs["input_ids"].shape[0]),
+            lambda module, args, kwargs: passes.append(tuple(kwargs["input_ids"].shape)),
             with_kwargs=True)
         self.addCleanup(hook.remove)
         self.group([make_job(s, batch_size=3, words=2) for s in range(4)])
-        self.assertTrue(rows)
-        self.assertLessEqual(max(rows), trainer.MAX_GROUP_ROWS)
+        self.assertTrue(passes)
+        for n_rows, length in passes:
+            self.assertLessEqual(n_rows * length, trainer.MAX_GROUP_TOKENS)
 
 
 class Grouping(unittest.TestCase):
@@ -436,14 +479,19 @@ class BatchedServer(Base):
         real_one, real_group = trainer.train_one_job, trainer.train_job_group
 
         def one(job, out_dir, base=None, on_step=None):
-            if job["train"]["seed"] == 0:
+            if job["train"]["seed"] == 0 and not started.is_set():  # flag off: held here
                 started.set()
                 release.wait(60)
             solos.append(job["train"]["seed"])
             return (solo_trainer or real_one)(job, out_dir, base=base, on_step=on_step)
 
         def many(jobs, *args, **kwargs):
-            groups.append([job["train"]["seed"] for job in jobs])
+            seeds = [job["train"]["seed"] for job in jobs]
+            if 0 in seeds and not started.is_set():
+                # The first job holds the worker; the others queue up and join its group.
+                started.set()
+                release.wait(60)
+            groups.append(seeds)
             return (group_trainer or real_group)(jobs, *args, **kwargs)
 
         real_reload, reloaded = server._load_clean_base, []
@@ -498,7 +546,7 @@ class BatchedServer(Base):
 
     def test_flag_on_trains_the_queued_jobs_together(self):
         ids, groups, solos = self.run_jobs(True, [1, 2, 3])
-        self.assertEqual((groups, solos), ([[1, 2, 3]], [0]))
+        self.assertEqual((groups, solos), ([[0]], []))  # 1, 2, 3 joined the group of 0
         self.assertEqual(self.states, ["done"] * 3)
         self.assert_adapters_equal_those_trained_alone(ids, [1, 2, 3])
 
@@ -516,9 +564,9 @@ class BatchedServer(Base):
             return real_one(job, *args, **kwargs)
 
         done, failed = server.STATS["done"], server.STATS["failed"]
-        # Two reloads: after the group and after job 2.
-        ids, groups, solos = self.run_jobs(True, [1, 2, 3], failing_group, solo, reloads=2)
-        self.assertEqual((groups, solos), ([[1, 2, 3]], [0, 1, 2, 3]))
+        # Three reloads: after the group of 0, after the group of 1, 2, 3, and after job 2.
+        ids, groups, solos = self.run_jobs(True, [1, 2, 3], failing_group, solo, reloads=3)
+        self.assertEqual((groups, solos), ([[0], [1, 2, 3]], [0, 1, 2, 3]))
         self.assertEqual(self.states, ["done", "failed", "done"])
         self.assertEqual(server.STATS["done"], done + 3)  # also the held-back first job
         self.assertEqual(server.STATS["failed"], failed + 1)  # once, and only job 2
@@ -539,8 +587,8 @@ class BatchedServer(Base):
                 return real_group(*args, **kwargs)
 
         ids, groups, solos = self.run_jobs(True, [1, 2, 3], group, reloads=1)
-        self.assertEqual((groups, solos), ([[1, 2, 3]], [0]))  # nothing is trained again
-        self.assertEqual(self.states, ["done", "failed", "done"])
+        self.assertEqual((groups, solos), ([[0]], []))  # 1, 2, 3 joined; the dropped one failed
+        self.assertEqual(self.states, ["failed", "done", "done"])
 
 
 class TracedPasses(Base):

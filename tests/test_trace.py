@@ -53,6 +53,17 @@ class Trace(unittest.TestCase):
         jobtrace.event("oddity", value=object())
         self.assertIn("object", self.read()[0]["value"])
 
+    def test_the_environment_switches_the_trace_on_only_when_the_variable_is_set(self):
+        from unittest import mock
+        jobtrace.enable(None)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SOUP_TRACE_LOG", None)
+            jobtrace.enable_from_env()
+            self.assertFalse(jobtrace.enabled())
+        with mock.patch.dict(os.environ, {"SOUP_TRACE_LOG": self.path}):
+            jobtrace.enable_from_env()
+            self.assertTrue(jobtrace.enabled())
+
     def test_pass_stats(self):
         stats = jobtrace.pass_stats([10, 5, 3])
         self.assertEqual(stats, {"rows": 3, "longest": 10, "padded_tokens": 30,

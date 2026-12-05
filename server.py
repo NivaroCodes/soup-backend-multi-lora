@@ -175,6 +175,24 @@ def _take_group(job_queue, first):
     return group
 
 
+def _pull_same_tier(job_queue, tier, room):
+    """Up to room queue entries of this tier from the head of the queue, in queue order. Never
+    waits. It stops at the first entry of another tier (a fast job waiting at the head keeps
+    its priority over batch jobs behind it) or one that must run alone; that entry stays in
+    its place."""
+    pulled = []
+    while len(pulled) < room:
+        try:
+            entry = job_queue.get_nowait()
+        except queue.Empty:
+            break
+        if entry[0] != tier or entry[-1].get("solo"):
+            job_queue.put(entry)  # its place is kept: the order is (priority, arrival)
+            break
+        pulled.append(entry)
+    return pulled
+
+
 def _run_group(group, base, job_queue):
     """Train the queue entries of one group together. Returns False if the base must be
     reloaded: a job failed, or the group as a whole did.
@@ -216,8 +234,45 @@ def _run_group(group, base, job_queue):
     try:
         with tempfile.TemporaryDirectory() as tmp:
             out_dirs = [os.path.join(tmp, str(i)) for i in range(len(group))]
+
+            joining = {}  # out_dir of a job that is being joined -> its queue entry
+
+            def take_more(n_active):
+                """Queue entries of the same tier for the running group, before its next step.
+                They are only taken from the queue here; on_joined or on_join_failed says what
+                became of each one."""
+                joined = []
+                for entry in _pull_same_tier(job_queue, group[0][0],
+                                             MAX_GROUP_SIZE - n_active):
+                    out_dir = os.path.join(tmp, f"join-{entry[2]}")
+                    joining[out_dir] = entry
+                    joined.append((entry[-1], out_dir))
+                return joined
+
+            def on_joined(index, out_dir):
+                entry = joining.pop(out_dir)
+                assert index == len(ids), "trainer and server disagree on the indexes"
+                ids.append(entry[2])
+                group.append(entry)
+                out_dirs.append(out_dir)
+                with LOCK:
+                    JOBS[entry[2]]["status"] = "running"
+                jobtrace.event("group_join", job_id=entry[2], index=index)
+
+            def on_join_failed(out_dir, error):
+                """The job goes back into the queue to run alone; the group goes on."""
+                entry = joining.pop(out_dir)
+                job_id = entry[2]
+                print(f"job {job_id} could not join the running group: {error}", flush=True)
+                with LOCK:
+                    JOBS[job_id].update(status="queued", done_steps=0, loss=None)
+                jobtrace.event("requeued", job_id=job_id, reason="join")
+                job_queue.put((entry[0], entry[1], job_id, dict(entry[-1], solo=True)))
+
             train_job_group([entry[-1] for entry in group], out_dirs, base,
-                            on_step=on_step, on_done=on_done, on_failed=on_failed)
+                            on_step=on_step, on_done=on_done, on_failed=on_failed,
+                            take_more=take_more, on_joined=on_joined,
+                            on_join_failed=on_join_failed)
     except BaseException as e:  # as in _run_job: the worker must survive
         traceback.print_exc()
         if "out of memory" in str(e):
@@ -253,13 +308,15 @@ def _worker(srv, slot):
     base = slot.pop()
     while True:
         entry = srv.job_queue.get()
-        group = _take_group(srv.job_queue, entry) if srv.batched else [entry]
-        if len(group) == 1:  # the single-adapter path, also in batched mode
-            *_, job_id, job = group[0]
-            ok = _run_job(job_id, job, base)
-        else:
+        if srv.batched and not entry[-1].get("solo"):
+            # Every job of batched mode runs in a group, even alone, so that others can join it.
+            # A job that must run alone (it failed in a group) takes the single-adapter path.
+            group = _take_group(srv.job_queue, entry)
             job_id = ", ".join(item[2] for item in group)
             ok = _run_group(group, base, srv.job_queue)
+        else:
+            *_, job_id, job = entry
+            ok = _run_job(job_id, job, base)
         if ok:
             continue
         # A failed job may have left LoRA layers or other damage in the base: replace it.
@@ -411,12 +468,25 @@ def make_server(bases, port=8000, batched=False):
     return srv
 
 
-def load_bases(model_path):
-    """Load one frozen base per training device, one after another, and log the memory."""
+def select_devices(devices, setting):
+    """The devices to train on: the first SOUP_WORKERS of them. setting is "1" or "2" (default
+    "2"); with fewer devices than that, every device is used."""
+    if setting is None or setting == "":
+        setting = "2"
+    if setting not in ("1", "2"):
+        raise ValueError(f"SOUP_WORKERS must be 1 or 2, not {setting!r}")
+    return devices[:int(setting)]
+
+
+def load_bases(model_path, setting=None):
+    """Load one frozen base per selected training device, one after another, and log the memory.
+    setting is SOUP_WORKERS (read from the environment when not given)."""
     import torch
     import trainer
 
-    devices = trainer.training_devices()
+    if setting is None:
+        setting = os.environ.get("SOUP_WORKERS")
+    devices = select_devices(trainer.training_devices(), setting)
     print(f"training devices: {', '.join(devices)} (one worker each)", flush=True)
     if devices == ["cpu"]:
         print("no CUDA device is visible: running one worker on the CPU", flush=True)
@@ -442,7 +512,8 @@ if __name__ == "__main__":
     if batched:
         print(f"batched training is ON: up to {MAX_GROUP_SIZE} jobs per worker", flush=True)
     jobtrace.enable_from_env()
-    jobtrace.start_gpu_sampler()
+    if jobtrace.enabled():  # the sampler runs nvidia-smi every second: only for a traced run
+        jobtrace.start_gpu_sampler()
     jobtrace.event("server_start", batched=batched)
     make_server(load_bases(os.environ.get("SOUP_MODEL", trainer.MODEL_ID)),
                 batched=batched).serve_forever()

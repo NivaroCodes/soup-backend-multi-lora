@@ -5,6 +5,8 @@ jobs in shared forward passes (see batched_lora.py), with the same math for each
 
 Labels come from soup-cli, so tokenisation and loss masking are the same as the reference.
 """
+import copy
+import math
 import os
 import random
 import threading
@@ -18,6 +20,7 @@ from peft import LoraConfig, get_peft_model
 from soup_cli.data.formats import format_to_messages
 from soup_cli.data.loss_mask import (NoCausalLossTargetError, build_assistant_only_labels,
                                      ensure_causal_loss_target)
+from safetensors.torch import save_file
 from torch.utils.checkpoint import checkpoint
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -36,6 +39,11 @@ MAX_GROUP_ROWS = MICRO_BATCH_SIZE
 # they are cut into passes, so that a pass holds rows of similar length and less padding. Each row
 # keeps its job, so the loss and the gradients of every job are the same up to rounding.
 SORT_ROWS = os.environ.get("SOUP_SORT_ROWS") == "1"
+# Most padded tokens of one forward pass of a job group: rows times the length of the longest row
+# of the pass. Rows are packed up to this, so a pass is big enough to keep the GPU busy. Memory is
+# kept by gradient checkpointing of the blocks (see train_job_group). A single row longer than the
+# limit runs alone.
+MAX_GROUP_TOKENS = int(os.environ.get("SOUP_MAX_GROUP_TOKENS", "8192"))
 # Per-thread timing state (the end of the latest pass), used only with the trace on.
 _TIMING = threading.local()
 # Most positions that go through the lm_head at once. It limits memory only. With the 151,936
@@ -286,7 +294,7 @@ class _Member:
         self.index, self.out_dir = index, out_dir
         self.examples = _training_examples(job, base)
         self.config = _lora_config(job)
-        self.adapter = _initial_adapter(base, self.config, train["seed"])
+        self.adapter = _fast_initial_adapter(base, self.config, train["seed"])
         # The order of model.parameters() in train_one_job: module by module, A before B.
         self.params = [p for a, b, _ in self.adapter.values() for p in (a, b)]
         self.optimizer = _optimizer(self.params, train["lr"])
@@ -294,6 +302,7 @@ class _Member:
                                     train["seed"])
         self.loss_scale = INITIAL_LOSS_SCALE
         self.loss = None  # of the latest step that had one
+        self.step = 0  # steps done by this job: a job that joins a running group starts at 0
 
 
 def _peft_lora_layers(model):
@@ -340,21 +349,71 @@ def _initial_adapter(base, config, seed):
     return _locked_lora_init(build)
 
 
+def _target_module_names(base, config):
+    """Names, in model order, of the Linear modules that PEFT wraps for config: a module is a
+    target when its name ends with one of config.target_modules."""
+    targets = tuple(config.target_modules)
+    return [name for name, module in base.model.named_modules()
+            if isinstance(module, torch.nn.Linear)
+            and any(name == t or name.endswith("." + t) for t in targets)]
+
+
+def _fast_initial_adapter(base, config, seed):
+    """The same weights as _initial_adapter, without building a PEFT model (which costs time on
+    every job). PEFT draws each A with kaiming_uniform_(a=sqrt(5)) in model order after
+    torch.manual_seed(seed) and sets B to zero; so does this. The test checks they are equal."""
+    def build():
+        torch.manual_seed(seed)
+        adapter = {}
+        for name in _target_module_names(base, config):
+            layer = base.model.get_submodule(name)
+            # PEFT builds lora_A and lora_B as nn.Linear modules, which draw their weights when
+            # they are constructed (B's draw too), and then draws A again. The RNG must follow.
+            torch.nn.init.kaiming_uniform_(torch.empty(config.r, layer.in_features), a=math.sqrt(5))
+            torch.nn.init.kaiming_uniform_(torch.empty(layer.out_features, config.r),
+                                           a=math.sqrt(5))
+            a = torch.empty(config.r, layer.in_features)
+            torch.nn.init.kaiming_uniform_(a, a=math.sqrt(5))
+            b = torch.zeros(layer.out_features, config.r)
+            adapter[name] = (torch.nn.Parameter(a), torch.nn.Parameter(b),
+                             config.lora_alpha / config.r)
+        return adapter
+
+    return _locked_lora_init(build)
+
+
 def _save_member(base, member):
-    """Write the adapter the way train_one_job does. The base must have no batched layers."""
-    with LORA_INIT_LOCK:  # PEFT draws initial weights, which are overwritten just below
-        model = get_peft_model(base.model, member.config)
-    try:
-        for name, layer in _peft_lora_layers(model):
-            a, b, _ = member.adapter[name]
-            layer.lora_A["default"].weight.data = a.detach()
-            layer.lora_B["default"].weight.data = b.detach()
-        _save_adapter(model, member.out_dir)
-    finally:
-        model.unload()
+    """Write the adapter of a finished job of a group: the two PEFT files, with the keys and the
+    config that save_pretrained writes, without building a PEFT model. No base layers are touched."""
+    config = copy.deepcopy(member.config)
+    config.base_model_name_or_path = base.model_path
+    config.inference_mode = True  # as save_pretrained writes it
+    weights = {}
+    for name, (a, b, _) in member.adapter.items():
+        weights[f"base_model.model.{name}.lora_A.weight"] = a.detach().to("cpu")
+        weights[f"base_model.model.{name}.lora_B.weight"] = b.detach().to("cpu")
+    config.save_pretrained(member.out_dir)
+    save_file(weights, os.path.join(member.out_dir, "adapter_model.safetensors"),
+              metadata={"format": "pt"})
 
 
-def group_backward_step(stack, work, pad_id, device, max_rows=MAX_GROUP_ROWS, sort_rows=None):
+def _chunk_by_tokens(entries, max_tokens):
+    """Consecutive chunks of entries (the last item of each is a row) such that a chunk's rows
+    times its longest row stay within max_tokens. A row longer than max_tokens is a chunk alone."""
+    chunks, current, longest = [], [], 0
+    for entry in entries:
+        length = len(entry[-1]["input_ids"])
+        if current and (len(current) + 1) * max(longest, length) > max_tokens:
+            chunks.append(current)
+            current, longest = [], 0
+        current.append(entry)
+        longest = max(longest, length)
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def group_backward_step(stack, work, pad_id, device, max_tokens=MAX_GROUP_TOKENS, sort_rows=None):
     """backward_step for several jobs at once. work is a list of (member, step batch).
 
     The rows of all jobs (those with an answer token) are put in one list, job after job, and
@@ -385,8 +444,7 @@ def group_backward_step(stack, work, pad_id, device, max_rows=MAX_GROUP_ROWS, so
                    for row in batch if count_answer_tokens([row])]
         if (SORT_ROWS if sort_rows is None else sort_rows):
             entries.sort(key=lambda entry: len(entry[2]["input_ids"]))  # stable: ties keep order
-        for start in range(0, len(entries), max_rows):
-            chunk = entries[start:start + max_rows]
+        for chunk in _chunk_by_tokens(entries, max_tokens):
             parts = []  # (member, n_tokens, rows of that job in this chunk), in row order
             for member, n_tokens, row in chunk:
                 if parts and parts[-1][0] is member:
@@ -410,13 +468,17 @@ def group_backward_step(stack, work, pad_id, device, max_rows=MAX_GROUP_ROWS, so
                          memory_before=jobtrace.device_memory(device))
             jobtrace.event("pass", **stats)  # logged before the pass, so an OOM has its state
             try:
+                # The rows stay routed through the backward too: with gradient checkpointing the
+                # blocks are recomputed during backward, and they read the routing again.
                 with stack.rows([member.adapter for member, _, _ in parts], row_slot):
                     hidden = causal_lm.model(input_ids=input_ids, attention_mask=attention_mask,
                                              use_cache=False).last_hidden_state
-                sums = [_head_loss_sum(causal_lm, job_hidden, job_labels)
-                        for job_hidden, job_labels in zip(hidden.split(sizes), labels.split(sizes))]
-                torch.stack([loss_sum * (member.loss_scale / n_tokens)
-                             for loss_sum, (member, n_tokens, _) in zip(sums, parts)]).sum().backward()
+                    sums = [_head_loss_sum(causal_lm, job_hidden, job_labels)
+                            for job_hidden, job_labels in zip(hidden.split(sizes),
+                                                              labels.split(sizes))]
+                    torch.stack([loss_sum * (member.loss_scale / n_tokens)
+                                 for loss_sum, (member, n_tokens, _) in zip(sums, parts)]
+                                ).sum().backward()
             except RuntimeError as e:
                 if "out of memory" in str(e):
                     jobtrace.event("pass_oom", members=stats["members"], rows=stats["rows"],
@@ -443,7 +505,8 @@ def group_backward_step(stack, work, pad_id, device, max_rows=MAX_GROUP_ROWS, so
     return losses, failed
 
 
-def train_job_group(jobs, out_dirs, base, on_step=None, on_done=None, on_failed=None):
+def train_job_group(jobs, out_dirs, base, on_step=None, on_done=None, on_failed=None,
+                    take_more=None, on_joined=None, on_join_failed=None):
     """Train the adapters of several jobs in shared forward passes of one base model.
 
     Job i is written to out_dirs[i]. on_step(i, done_steps, loss) is called after each of its
@@ -452,10 +515,19 @@ def train_job_group(jobs, out_dirs, base, on_step=None, on_done=None, on_failed=
     on_failed(i, error) is called and the others continue. Any other error is raised and ends
     the whole group: jobs for which neither callback was called have no result.
 
+    take_more(n_active) is called before every step: it returns a list of (job, out_dir) to add
+    to the running group. A job that joins starts at its own step 0 with its own batches; its
+    index is the next free one, reported with on_joined(index, out_dir) once it is in the group.
+    If a job cannot join (for example out of memory while its LoRA is created), on_join_failed(
+    out_dir, error) is called instead, nothing is added, and the group goes on. Without
+    on_join_failed such an error ends the group, as any other error.
+
     Returns the last loss of each job, in order (None for a dropped job). It temporarily
     replaces layers of the base model, so concurrent calls must each have their own base.
     """
     _TIMING.pass_end = None  # the first pass of a call has no previous pass to measure from
+    # Blocks keep only their inputs and recompute the rest in backward: memory for big passes.
+    base.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     members = [_Member(i, job, out_dir, base)
                for i, (job, out_dir) in enumerate(zip(jobs, out_dirs, strict=True))]
     pad_id = base.tokenizer.pad_token_id or 0
@@ -464,10 +536,27 @@ def train_job_group(jobs, out_dirs, base, on_step=None, on_done=None, on_failed=
     try:
         stack.install()
         base.model.train()
-        active, step = list(members), 0
+        active = list(members)
         while active:
-            step += 1
-            work = [(m, [m.examples[i] for i in m.batches[step - 1]]) for m in active]
+            for job, out_dir in (take_more(len(active)) if take_more else ()):
+                index = len(members)
+                try:
+                    with stack.removed():  # PEFT needs the plain base to create the new LoRA
+                        member = _Member(index, job, out_dir, base)
+                    stack.add(member.adapter)  # wraps only the modules new to the stack
+                except Exception as error:
+                    if on_join_failed is None:
+                        raise
+                    jobtrace.event("join_failed", index=index, error=str(error)[:200])
+                    on_join_failed(out_dir, error)
+                    continue
+                members.append(member)
+                results.append(None)
+                active.append(member)
+                jobtrace.event("member_added", index=member.index, active=len(active))
+                if on_joined:
+                    on_joined(index, out_dir)
+            work = [(m, [m.examples[i] for i in m.batches[m.step]]) for m in active]
             losses, failed = group_backward_step(stack, work, pad_id, base.device)
             for member in failed:
                 active.remove(member)
@@ -483,9 +572,10 @@ def train_job_group(jobs, out_dirs, base, on_step=None, on_done=None, on_failed=
                     loop_seconds += time.perf_counter() - started
                 if losses[member.index] is not None:
                     member.loss = losses[member.index]
+                member.step += 1
                 if on_step:
-                    on_step(member.index, step, member.loss)
-                if step == len(member.batches):
+                    on_step(member.index, member.step, member.loss)
+                if member.step == len(member.batches):
                     with stack.removed():
                         _save_member(base, member)
                     results[member.index] = member.loss
@@ -498,3 +588,4 @@ def train_job_group(jobs, out_dirs, base, on_step=None, on_done=None, on_failed=
         return results
     finally:
         stack.remove()
+        base.model.gradient_checkpointing_disable()  # the single-adapter path does not use it
