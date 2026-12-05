@@ -24,7 +24,10 @@ import urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POLL_S = 0.25
-N_EXAMPLES, BATCH_SIZE, MAX_LEN = 320, 16, 1024
+N_EXAMPLES = 320
+LARGE = {"batch_size": 2, "max_len": 1024}
+SHORT = {"batch_size": 16, "max_len": 128}
+SHORT_REPEAT = 3  # at most this many filler sentences, so that the answers fit in 128 tokens
 WORST_SEED, WORST_R = 404, 64  # r = 64 is the largest the API accepts
 NVIDIA_CSV = os.path.join("stand-out-smoke", "nvidia.csv")
 NVIDIA_CMD = ["nvidia-smi", "--query-gpu=index,memory.used,utilization.gpu", "--format=csv",
@@ -69,11 +72,13 @@ def build_jobs(repeat):
     """The builder sets the format. Its record fields are kept; only the texts are longer."""
     job_body = payload_builder()
     jobs = []
-    for tier, seed in (("fast", 101), ("fast", 202), ("batch", WORST_SEED), ("batch", 303)):
-        examples = [{"instruction": f"Item {seed}-{i}. " + FILLER * repeat + "What is next?",
-                     "output": f"The answer is {2 * i}. " + FILLER * min(repeat, 5)}
+    for tier, seed, size in (("fast", 101, LARGE), ("fast", 202, LARGE),
+                             ("batch", WORST_SEED, LARGE), ("batch", 505, SHORT)):
+        n = min(repeat, SHORT_REPEAT) if size is SHORT else repeat
+        examples = [{"instruction": f"Item {seed}-{i}. " + FILLER * n + "What is next?",
+                     "output": f"The answer is {2 * i}. " + FILLER * min(n, 5)}
                     for i in range(N_EXAMPLES)]
-        body = job_body(examples, batch_size=BATCH_SIZE, max_len=MAX_LEN, seed=seed)
+        body = job_body(examples, seed=seed, **size)
         if seed == WORST_SEED:
             body["lora"] = dict(body["lora"], r=WORST_R, alpha=2 * WORST_R,
                                 targets=largest_targets())
@@ -282,7 +287,7 @@ def main():
     parser.add_argument("--server-log", default=os.environ.get("SERVER_LOG", "server.log"),
                         help="file with the server's output (default: $SERVER_LOG or server.log)")
     parser.add_argument("--repeat", type=int, default=80,
-                        help="filler sentences per instruction (sets the sequence length)")
+                        help="filler sentences per instruction in the max_len 1024 jobs")
     parser.add_argument("--timeout", type=float, default=1800, help="seconds for all jobs")
     args = parser.parse_args()
 

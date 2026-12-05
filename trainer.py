@@ -13,6 +13,7 @@ from peft import LoraConfig, get_peft_model
 from soup_cli.data.formats import format_to_messages
 from soup_cli.data.loss_mask import (NoCausalLossTargetError, build_assistant_only_labels,
                                      ensure_causal_loss_target)
+from torch.utils.checkpoint import checkpoint
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 MODEL_ID = "Qwen/Qwen3-0.6B"
@@ -20,6 +21,11 @@ IGNORE_INDEX = -100
 # A step of batch_size examples is processed in chunks of this size (gradient accumulation).
 # It limits memory only: the gradient does not depend on it.
 MICRO_BATCH_SIZE = 4
+# Most positions that go through the lm_head at once. It limits memory only. With the 151,936
+# entries of Qwen3's vocabulary, one position takes about 0.3 MB of fp16 logits plus 0.6 MB for
+# each fp32 copy (logits, log-probabilities, gradient). At 256 positions each fp32 tensor is
+# about 150 MiB; at 1024 it would be about 600 MiB, and several are alive at once.
+LOSS_CHUNK_SIZE = 256
 # Backward runs through fp16 layers, where small gradients underflow to zero. The loss is
 # multiplied by this factor before backward and the LoRA gradients are divided by it after.
 INITIAL_LOSS_SCALE = 1024.0
@@ -119,15 +125,34 @@ def _pad(rows, value, device):
 
 
 def answer_loss_sum(model, examples, pad_id, device):
-    """SUM of the cross-entropy over all answer tokens of one micro-batch, in fp32."""
+    """SUM of the cross-entropy over all answer tokens of one micro-batch, in fp32.
+
+    The transformer body runs once. The lm_head sees only the positions that predict an answer
+    token, at most LOSS_CHUNK_SIZE at a time.
+    """
     input_ids = _pad([ex["input_ids"] for ex in examples], pad_id, device)
     attention_mask = _pad([ex["attention_mask"] for ex in examples], 0, device)
     labels = _pad([ex["labels"] for ex in examples], IGNORE_INDEX, device)
-    logits = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).logits
-    # The logits at position t predict the token at position t + 1.
+    # A PEFT model injects its LoRA layers into the wrapped model, so they stay active here.
+    causal_lm = model.get_base_model() if hasattr(model, "get_base_model") else model
+    hidden = causal_lm.model(input_ids=input_ids, attention_mask=attention_mask,
+                             use_cache=False).last_hidden_state
+    # The hidden state at position t predicts the token at position t + 1.
     targets = labels[:, 1:]
     is_answer = targets != IGNORE_INDEX
-    return F.cross_entropy(logits[:, :-1][is_answer].float(), targets[is_answer], reduction="sum")
+    head = causal_lm.get_output_embeddings()
+
+    def chunk_loss(states, chunk_targets):
+        return F.cross_entropy(head(states).float(), chunk_targets, reduction="sum")
+
+    # checkpoint: without it, autograd would keep the fp32 log-probabilities of every chunk
+    # until backward. With it, backward recomputes one chunk at a time.
+    losses = [checkpoint(chunk_loss, states, chunk_targets, use_reentrant=False,
+                         preserve_rng_state=False)  # the head draws no random numbers
+              for states, chunk_targets in zip(
+                  hidden[:, :-1][is_answer].split(LOSS_CHUNK_SIZE),
+                  targets[is_answer].split(LOSS_CHUNK_SIZE))]
+    return torch.stack(losses).sum()
 
 
 def backward_step(model, batch, pad_id, device, loss_scale, micro_batch_size=MICRO_BATCH_SIZE):

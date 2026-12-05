@@ -356,6 +356,93 @@ class Training(unittest.TestCase):
         self.assert_base_unchanged()
 
 
+def full_logits_loss_sum(model, examples, pad_id, device):
+    """The earlier answer_loss_sum, kept as the reference: logits for every position."""
+    input_ids = trainer._pad([ex["input_ids"] for ex in examples], pad_id, device)
+    attention_mask = trainer._pad([ex["attention_mask"] for ex in examples], 0, device)
+    labels = trainer._pad([ex["labels"] for ex in examples], trainer.IGNORE_INDEX, device)
+    logits = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).logits
+    targets = labels[:, 1:]
+    is_answer = targets != trainer.IGNORE_INDEX
+    return torch.nn.functional.cross_entropy(
+        logits[:, :-1][is_answer].float(), targets[is_answer], reduction="sum")
+
+
+class AnswerLoss(unittest.TestCase):
+    CHUNK = 7  # small, so that a micro-batch needs several chunks
+
+    def setUp(self):
+        base = trainer.load_base(MODEL_PATH, device="cpu")
+        self.model = trainer.get_peft_model(base.model, trainer.LoraConfig(
+            r=4, lora_alpha=8, target_modules=["q_proj", "v_proj", "down_proj"],
+            lora_dropout=0.0, bias="none", task_type="CAUSAL_LM"))
+        self.model.train()
+        self.params = [p for p in self.model.parameters() if p.requires_grad]
+        with torch.no_grad():  # with the zero init of lora_B, the lora_A gradients are zero
+            generator = torch.Generator().manual_seed(1)
+            for p in self.params:
+                p.add_(torch.randn(p.shape, generator=generator) * 0.02)
+        self.head = self.model.get_base_model().get_output_embeddings()
+        # Rows of different lengths (padding), and one row without an answer token.
+        rows = [GOOD, {"instruction": "Count to three, please.", "output": "One, two, three."},
+                CUT, {"instruction": "Why?", "output": "Because."}] * 2
+        self.batch = trainer.encode_examples(rows, base.tokenizer, 128)
+        self.pad_id = base.tokenizer.pad_token_id
+
+    def step(self, loss_function):
+        with mock.patch.object(trainer, "answer_loss_sum", loss_function), \
+                mock.patch.object(trainer, "LOSS_CHUNK_SIZE", self.CHUNK):
+            loss, scale = trainer.backward_step(self.model, self.batch, self.pad_id, "cpu", 1024.0)
+        return loss, scale, [p.grad.clone() for p in self.params]
+
+    def test_loss_and_gradients_equal_the_full_logits_version(self):
+        old_loss, old_scale, old_grads = self.step(full_logits_loss_sum)
+        new_loss, new_scale, new_grads = self.step(trainer.answer_loss_sum)
+        self.assertEqual(new_scale, old_scale)
+        self.assertAlmostEqual(new_loss, old_loss, delta=1e-5)
+        self.assertTrue(all(g.abs().max() > 0 for g in old_grads))
+        for new, old in zip(new_grads, old_grads):
+            torch.testing.assert_close(new, old, rtol=1e-4, atol=1e-6)
+
+    def test_lm_head_gets_only_answer_positions_in_chunks(self):
+        micro = self.batch[:4]
+        n_answers = trainer.count_answer_tokens(micro)
+        self.assertGreater(n_answers, 2 * self.CHUNK)
+        shapes = []
+        hook = self.head.register_forward_pre_hook(
+            lambda module, args: shapes.append(tuple(args[0].shape)))
+        self.addCleanup(hook.remove)
+        body = self.model.get_base_model().model
+        body_calls = []
+        body_hook = body.register_forward_pre_hook(lambda module, args: body_calls.append(1))
+        self.addCleanup(body_hook.remove)
+
+        with mock.patch.object(trainer, "LOSS_CHUNK_SIZE", self.CHUNK):
+            loss = trainer.answer_loss_sum(self.model, micro, self.pad_id, "cpu")
+        forward = list(shapes)
+        self.assertEqual(sum(shape[0] for shape in forward), n_answers)
+        loss.backward()
+
+        for shape in shapes:  # also the recomputation during backward
+            self.assertEqual(len(shape), 2, shape)  # never (batch, sequence, hidden)
+            self.assertLessEqual(shape[0], self.CHUNK)
+        self.assertEqual(sum(shape[0] for shape in shapes[len(forward):]), n_answers)
+        self.assertEqual(len(body_calls), 1)
+
+    def test_chunk_logits_are_not_kept_for_backward(self):
+        saved = []
+
+        def pack(tensor):
+            saved.append(tuple(tensor.shape))
+            return tensor
+
+        vocab = self.head.out_features
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+            trainer.answer_loss_sum(self.model, self.batch[:4], self.pad_id, "cpu")
+        self.assertTrue(saved)
+        self.assertEqual([s for s in saved if len(s) >= 2 and s[-1] == vocab], [])
+
+
 class Workers(unittest.TestCase):
     """The queue and the worker threads. All but one test replace the trainer with a stub."""
 
