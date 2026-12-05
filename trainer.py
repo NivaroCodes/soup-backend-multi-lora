@@ -19,6 +19,7 @@ from soup_cli.data.loss_mask import (NoCausalLossTargetError, build_assistant_on
 from torch.utils.checkpoint import checkpoint
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+import jobtrace
 from batched_lora import AdapterStack
 
 MODEL_ID = "Qwen/Qwen3-0.6B"
@@ -386,13 +387,24 @@ def group_backward_step(stack, work, pad_id, device, max_tokens=MAX_GROUP_TOKENS
             sizes = [len(job_rows) for _, _, job_rows in parts]
             row_slot = torch.tensor([slot for slot, size in enumerate(sizes)
                                      for _ in range(size)], device=device)
-            with stack.rows([member.adapter for member, _, _ in parts], row_slot):
-                hidden = causal_lm.model(input_ids=input_ids, attention_mask=attention_mask,
-                                         use_cache=False).last_hidden_state
-            sums = [_head_loss_sum(causal_lm, job_hidden, job_labels)
-                    for job_hidden, job_labels in zip(hidden.split(sizes), labels.split(sizes))]
-            torch.stack([loss_sum * (member.loss_scale / n_tokens)
-                         for loss_sum, (member, n_tokens, _) in zip(sums, parts)]).sum().backward()
+            stats = jobtrace.pass_stats([len(ex["input_ids"]) for ex in rows])
+            stats.update(members=[member.index for member, _, _ in parts], rows_per_job=sizes,
+                         memory_before=jobtrace.device_memory(device))
+            jobtrace.event("pass", **stats)  # logged before the pass, so an OOM has its state
+            try:
+                with stack.rows([member.adapter for member, _, _ in parts], row_slot):
+                    hidden = causal_lm.model(input_ids=input_ids, attention_mask=attention_mask,
+                                             use_cache=False).last_hidden_state
+                sums = [_head_loss_sum(causal_lm, job_hidden, job_labels)
+                        for job_hidden, job_labels in zip(hidden.split(sizes), labels.split(sizes))]
+                torch.stack([loss_sum * (member.loss_scale / n_tokens)
+                             for loss_sum, (member, n_tokens, _) in zip(sums, parts)]).sum().backward()
+            except RuntimeError as e:
+                if "out of memory" in str(e):
+                    jobtrace.event("pass_oom", members=stats["members"], rows=stats["rows"],
+                                   padded_tokens=stats["padded_tokens"],
+                                   memory_before=stats["memory_before"], error=str(e)[:200])
+                raise
             for loss_sum, (member, _, _) in zip(sums, parts):
                 totals[member.index] += loss_sum.item()
         retry = []
