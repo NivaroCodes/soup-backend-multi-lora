@@ -3,6 +3,9 @@
 Milestone 2a: one worker thread per CUDA device, each with its own copy of the frozen base
 model, trains one job at a time (see trainer.py). A free worker takes the queued fast-tier job
 that arrived first or, if no fast job waits, the batch job that arrived first.
+
+With SOUP_BATCHED=1 (off by default) a worker also takes the next queued jobs of the same tier,
+up to MAX_GROUP_SIZE, and trains them together in shared forward passes.
 """
 import gc
 import io
@@ -27,6 +30,9 @@ ALLOWED_TARGETS = {
 }
 ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors")
 MAX_BODY_BYTES = 16 * 1024 * 1024  # not set by the brief: protects the server's memory
+# Batched mode only. One forward pass holds up to MAX_GROUP_SIZE * trainer.MICRO_BATCH_SIZE
+# rows. Not yet measured on a GPU.
+MAX_GROUP_SIZE = 4
 
 LOCK = threading.Lock()
 JOBS = {}  # job_id -> dict(token, status, done_steps, total_steps, loss, done_at, adapter, tier)
@@ -138,6 +144,73 @@ def _run_job(job_id, job, base):
     return True
 
 
+def _take_group(job_queue, first):
+    """first plus the jobs that are next in the queue and may train with it. Never waits.
+
+    Only jobs of one tier train together, so that a fast job is not slowed down by batch jobs.
+    A job that has to run alone is not grouped.
+    """
+    group = [first]
+    while not first[-1].get("solo") and len(group) < MAX_GROUP_SIZE:
+        try:
+            entry = job_queue.get_nowait()
+        except queue.Empty:
+            break
+        if entry[0] != first[0] or entry[-1].get("solo"):
+            job_queue.put(entry)  # its place is kept: the order is (priority, arrival)
+            break
+        group.append(entry)
+    return group
+
+
+def _run_group(group, base, job_queue):
+    """Train the queue entries of one group together. Returns False if the base must be
+    reloaded: a job failed, or the group as a whole did.
+
+    After a group failure it is unknown which job caused it, so none of the unfinished ones is
+    marked failed: they go back into the queue, each to be trained alone from the start.
+    """
+    from trainer import train_job_group
+
+    ids = [entry[2] for entry in group]
+    finished, failed = set(), set()
+
+    def on_step(i, done_steps, loss):
+        with LOCK:
+            JOBS[ids[i]].update(done_steps=done_steps, loss=loss)
+
+    def on_done(i, loss):
+        adapter = _tar_adapter(out_dirs[i])
+        with LOCK:
+            JOBS[ids[i]].update(status="done", done_at=time.time(), adapter=adapter)
+            STATS["done"] += 1
+        finished.add(i)
+
+    def on_failed(i, error):
+        print(f"job {ids[i]} failed: {error}", flush=True)
+        _mark_failed(ids[i])
+        failed.add(i)
+
+    with LOCK:
+        for job_id in ids:
+            JOBS[job_id]["status"] = "running"
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dirs = [os.path.join(tmp, str(i)) for i in range(len(group))]
+            train_job_group([entry[-1] for entry in group], out_dirs, base,
+                            on_step=on_step, on_done=on_done, on_failed=on_failed)
+    except BaseException:  # as in _run_job: the worker must survive
+        traceback.print_exc()
+        for i, (priority, arrival, job_id, job) in enumerate(group):
+            if i in finished or i in failed:
+                continue
+            with LOCK:
+                JOBS[job_id].update(status="queued", done_steps=0, loss=None)
+            job_queue.put((priority, arrival, job_id, dict(job, solo=True)))
+        return False
+    return not failed
+
+
 def _load_clean_base(model_path, device):
     """Load a replacement for a base that the caller no longer references."""
     import trainer
@@ -157,8 +230,15 @@ def _worker(srv, slot):
     # pop(): Thread keeps its arguments while it runs, and they must not keep the model alive.
     base = slot.pop()
     while True:
-        *_, job_id, job = srv.job_queue.get()
-        if _run_job(job_id, job, base):
+        entry = srv.job_queue.get()
+        group = _take_group(srv.job_queue, entry) if srv.batched else [entry]
+        if len(group) == 1:  # the single-adapter path, also in batched mode
+            *_, job_id, job = group[0]
+            ok = _run_job(job_id, job, base)
+        else:
+            job_id = ", ".join(item[2] for item in group)
+            ok = _run_group(group, base, srv.job_queue)
+        if ok:
             continue
         # A failed job may have left LoRA layers or other damage in the base: replace it.
         model_path, device = base.model_path, base.device
@@ -284,11 +364,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def make_server(bases, port=8000):
+def make_server(bases, port=8000, batched=False):
     """Start one training worker per base and return the HTTP server (not yet serving).
 
     bases is one trainer.Base or a list of them. A job adds LoRA layers to its worker's base,
-    so no two workers may have the same model.
+    so no two workers may have the same model. batched=True lets a worker train several queued
+    jobs together.
     """
     bases = bases if isinstance(bases, list) else [bases]
     if len({id(base.model) for base in bases}) != len(bases):
@@ -297,6 +378,7 @@ def make_server(bases, port=8000):
     srv.tokenizer = bases[0].tokenizer  # used to check the examples of a submitted job
     srv.job_queue = queue.PriorityQueue()  # shared: a job goes to whichever worker is free
     srv.healthy_workers = len(bases)
+    srv.batched = batched
     for base in bases:
         threading.Thread(target=_worker, args=(srv, [base]),
                          name=f"worker-{base.device}", daemon=True).start()
@@ -330,4 +412,8 @@ if __name__ == "__main__":
     import trainer
 
     # The base models are loaded before the port opens, so "ready" means ready to train.
-    make_server(load_bases(os.environ.get("SOUP_MODEL", trainer.MODEL_ID))).serve_forever()
+    batched = os.environ.get("SOUP_BATCHED") == "1"
+    if batched:
+        print(f"batched training is ON: up to {MAX_GROUP_SIZE} jobs per worker", flush=True)
+    make_server(load_bases(os.environ.get("SOUP_MODEL", trainer.MODEL_ID)),
+                batched=batched).serve_forever()
